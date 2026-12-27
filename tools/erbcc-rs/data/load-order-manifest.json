@@ -79,7 +79,7 @@
         "note": "4.980（canonical 编译基准）的全部表外名字：文件 + 目录（git 历史里的 4.981 快照是 base）"
       },
       {
-        "corpus": "D:/Game/game-resources/ERB",
+        "corpus": "D:/work/game-resources/ERB",
         "added": 313,
         "note": "最新蛇版 20261220 / eraTW 4.981 的全部表外文件与目录名；由官方 CollationKeyMerge.java 在 JDK17 ja-JP TERTIARY 下追加，旧 5211 条逐字节保留"
       }
