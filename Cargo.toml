@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["crates/frame-ir", "crates/canvas", "crates/host-ffi", "crates/android-jni", "crates/vm-native", "crates/rusera-vm-ir", "crates/rusera-kernel-wire", "crates/rusera-vm-store", "crates/rusera-vm-tables", "crates/rusera-vm-text", "crates/rusera-vm-rng", "crates/rusera-vm-types", "crates/rusera-vm-ports", "crates/rusera-vm-exec", "crates/rusera-vm-builtins", "crates/rusera-kernel-ffi", "crates/rusera-kernel-jni", "crates/rusera-vm-save", "crates/rusera-vm-save-codec", "crates/rusera-vm-save-host", "crates/rusera-vm-runtime", "crates/rusera-vm-mod", "crates/rusera-vm-patch", "crates/rusera-mod-wasm", "crates/rusera-mod-sdk", "crates/rusera-present", "crates/rusera-desktop", "crates/rusera-dbg", "crates/rusera-vm-session", "crates/rusera-vm-input", "crates/rusera-vm-bench", "crates/rusera-vm-config", "crates/rusera-vm-host", "crates/rusera-realturn", "crates/rusera-vm-sql", "crates/rusera-vm-update", "crates/rusera-vm-diag", "crates/rusera-vm-compat", "crates/rusera-vm-fn", "crates/rusera-vm-asset", "crates/rusera-vm-screen", "crates/rusera-vm-vars", "crates/rusera-tools"] # w9-sql / w28-l5 追加在末尾；demo→rusera-tools；rusera-kernel-jni 为独立 Android JNI 启动层
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+frame-ir = { path = "crates/frame-ir" }
+canvas = { path = "crates/canvas" }
+host-ffi = { path = "crates/host-ffi" }
+rusera-present = { path = "crates/rusera-present" }
+rusera-desktop = { path = "crates/rusera-desktop" }
+imgio = "0.2.0"
+wgpu = "31.0.1"
+cosmic-text = "0.19.0"
+swash = "0.2"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+png = "0.18"
+winit = "0.30"
+jni = "0.22"
+env_logger = "0.11"
+log = "0.4"
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch", "deterministic"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+# SDF 生成是纯 CPU 暴力循环，dev 档也要能跑 1000 字 PoC
+opt-level = 2

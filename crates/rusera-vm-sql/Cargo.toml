@@ -1,0 +1,18 @@
+[package]
+name = "rusera-vm-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "W9-SQL：真实 SQLite 的 SqlPort 宿主实现（rusqlite bundled），语义锚 core-vm SqlDriver/SqlSession/SqlMethods"
+
+[lib]
+name = "rusera_vm_sql"
+path = "src/lib.rs"
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+ouroboros = "0.18"
+xml-rs = "0.8"

@@ -1,0 +1,11 @@
+[package]
+name = "rusera-vm-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# 值原语统一到 rusera-vm-types（ErbInt/ErbReal/ErbStr/StrId）；本 crate 内 src/types.rs 只做 re-export。
+# 不依赖 ir/tables（系统布局常量在本 crate layout.rs，表由 crate 自身生成物提供）。
+rusera-vm-types = { path = "../rusera-vm-types" }

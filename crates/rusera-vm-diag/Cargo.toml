@@ -1,0 +1,17 @@
+[package]
+name = "rusera-vm-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "运行时诊断与快照容器（W28-L5 移植 core-vm diag/snapshot 包）"
+
+[lib]
+name = "rusera_vm_diag"
+path = "src/lib.rs"
+
+[dependencies]
+flate2 = "1.0"
+sha2 = "0.10"
+serde = "1"
+serde_json = "1"

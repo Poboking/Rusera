@@ -1,0 +1,20 @@
+[package]
+name = "rusera-kernel-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera Android KernelBoot JNI 启动薄层：经 kernel-ffi 公共 C ABI 转发到 Rust 内核"
+
+[lib]
+# 新 crate 的 Rust/JNI 库名；Android 打包脚本将产物复制为 librusera_kernel_ffi.so，
+# 保持 Kotlin `System.loadLibrary("rusera_kernel_ffi")` 与现有安装路径兼容。
+name = "rusera_kernel_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rusera-kernel-ffi = { path = "../rusera-kernel-ffi", default-features = false, features = ["c-abi"] }
+jni.workspace = true
+
+[dev-dependencies]
+rusera-kernel-wire = { path = "../rusera-kernel-wire" }

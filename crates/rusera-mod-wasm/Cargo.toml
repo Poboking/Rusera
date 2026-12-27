@@ -1,0 +1,16 @@
+[package]
+name = "rusera-mod-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusera-mod-sdk = { path = "../rusera-mod-sdk" }
+# M5b 默认引擎：纯 Rust 解释器 wasmi，钉死 =2.0.6。feature 取最小集：
+# std + stable + validate（装载期验证）+ auto-dispatch（按目标自动选执行器，不引 wasmtime/cranelift）
+# + deterministic（Wasm 3.0 确定性 profile：浮点跨平台可复现；fuel 计数不进持久化快照）。
+# 不启用 wat（生产不接收文本 wasm）、memory64、simd。
+wasmi = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

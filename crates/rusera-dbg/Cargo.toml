@@ -1,0 +1,23 @@
+[package]
+name = "rusera-dbg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera Rust 内核调试工具链（V5）：观测式单步/断点/调用栈/trace、sweep 清扫、ledger JSONL 与 compare"
+
+[lib]
+name = "rusera_dbg"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusera-dbg"
+path = "src/main.rs"
+
+[dependencies]
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+rusera-vm-types = { path = "../rusera-vm-types" }
+regex = "=1.13.2"
+serde_json = "1"

@@ -1,0 +1,20 @@
+[package]
+name = "rusera-vm-save"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Compatibility facade for the pure save codec and save host adapters"
+
+[dependencies]
+rusera-vm-save-codec = { path = "../rusera-vm-save-codec" }
+rusera-vm-save-host = { path = "../rusera-vm-save-host" }
+
+[dev-dependencies]
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+
+[lints.rust]
+unsafe_code = "forbid"

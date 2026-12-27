@@ -1,0 +1,14 @@
+[package]
+name = "rusera-kernel-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera Rust 内核 C ABI 1.0 的 wire 编解码（信封 / M0 op / 回复 / KernelStats / 状态码）：零业务，仅复用零依赖 rusera-vm-types 的共享值类型"
+
+[lib]
+name = "rusera_kernel_wire"
+path = "src/lib.rs"
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }

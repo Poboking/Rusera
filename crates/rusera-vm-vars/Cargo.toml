@@ -1,0 +1,12 @@
+[package]
+name = "rusera-vm-vars"
+version = "0.1.0"
+edition = "2021"
+description = "变量持久化域派生与 Mod CSV 稳定身份键（core/vars 残余移植）"
+
+[lib]
+name = "rusera_vm_vars"
+path = "src/lib.rs"
+
+[dependencies]
+rusera-vm-text = { path = "../rusera-vm-text" }

@@ -1,0 +1,33 @@
+[package]
+name = "rusera-vm-exec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-tables = { path = "../rusera-vm-tables" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-vm-rng = { path = "../rusera-vm-rng" }
+rusera-vm-builtins = { path = "../rusera-vm-builtins" }
+rusera-vm-host = { path = "../rusera-vm-host" }
+rusera-vm-input = { path = "../rusera-vm-input" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+# GETCONFIG/GETCONFIGS 名称解析（日文/英文标签互认 + 缺键默认值）：config 的规格表是唯一来源，
+# 不在 exec 侧另抄一份标签表。
+rusera-vm-config = { path = "../rusera-vm-config" }
+rusera-vm-fn = { path = "../rusera-vm-fn" }
+# 结构化 #DIM 未解析常量分类（L34-P3-7，禁止再按文案 heuristics）
+rusera-vm-vars = { path = "../rusera-vm-vars" }
+# FINDELEMENT/FINDLASTELEMENT 字符串数组正则匹配（与 rusera-vm-builtins 同锁版本）
+regex = "=1.13.2"
+# 构建期 engine-profile.json 印章严格反序列化（duplicate/unknown/type 校验；与 rusera-vm-update 同版本）
+serde_json = "1"
+# StampObject Visitor 的 trait 来源（无需 derive；与 rusera-mod-wasm 同 serde 1）
+serde = "1"
+
+[dev-dependencies]
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-ir = { path = "../rusera-vm-ir" }

@@ -1,0 +1,25 @@
+[package]
+name = "rusera-vm-builtins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera VM pure expression builtins, dispatched from generated kernel tables"
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-vm-tables = { path = "../rusera-vm-tables" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+# HTML_* 出口的唯一 UTF-16 实现（html_entities / html_substring / 严格量宽）在 rusera-vm-fn；
+# fn 不依赖 builtins，无环。删除本 crate 内重复的 HTML 反转义/剥标签/近似计数。
+rusera-vm-fn = { path = "../rusera-vm-fn" }
+# W28-L2：XML_* 方法直接复用 sql crate 的只读 XPath DOM/XmlPool（xpath.rs）；
+# sql crate 不依赖 builtins，无环。节点写/序列化变更 API 待 sql 侧补（见交付清单）。
+rusera-vm-sql = { path = "../rusera-vm-sql" }
+# JDK17 Double.toString 的唯一纯 Rust 实现（patch 头文本与本层错误文案共用）。
+rusera-vm-patch = { path = "../rusera-vm-patch" }
+regex = "=1.13.2"
+# .NET-compatible look-around/backreference backtracking backend for REPLACE/STRCOUNT;
+# linear-time `regex` stays the fast path when no advanced feature is present.
+fancy-regex = "=0.22.0"

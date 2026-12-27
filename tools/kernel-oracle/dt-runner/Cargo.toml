@@ -1,0 +1,19 @@
+[package]
+name = "dt-vectors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone oracle harness: lives inside the android tree but outside the
+# crates/ workspace so it can be built against the in-tree crates without
+# editing crates/Cargo.toml (w2-oracle file surface is tools/** only).
+[workspace]
+
+[[bin]]
+name = "dt-vectors"
+path = "main.rs"
+
+[dependencies]
+rusera-vm-builtins = { path = "../../../crates/rusera-vm-builtins" }
+rusera-vm-ports = { path = "../../../crates/rusera-vm-ports" }
+rusera-vm-types = { path = "../../../crates/rusera-vm-types" }

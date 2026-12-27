@@ -1,0 +1,5 @@
+{"schema":"rusera-text-samples-v1","note":"deterministic; no timestamp; replay: cargo run -p rusera-tools --bin bench_text -- --dump-fir","samples":[
+  {"id":"title","file":"title.fir","bytes":453,"fnv1a64":"f9155bc6e38ece28","glyphs":81,"source":"eraTW4.981-261116 ERB/TITLE.ERB:68-83,105 静态字面量（变量行以目录版本占位）"},
+  {"id":"body","file":"body.fir","bytes":2324,"fnv1a64":"2bf0dbdab0f8c6bf","glyphs":1188,"source":"eraTW4.981-261116 魔改版更新记录文档/画蛇又添足版自改emuera相关说明.txt（extract_corpus_samples.ps1 固定切片）"},
+  {"id":"portrait","file":"portrait.fir","bytes":1032,"fnv1a64":"943a3bcc9f9b24ca","glyphs":421,"source":"立绘布局参照 ERB/グラフィック表示ライブラリ/グラフィック表示.ERB；文本为同语料固定切片，占位矩形无外部美术依赖"}
+]}

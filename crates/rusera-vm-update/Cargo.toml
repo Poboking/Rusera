@@ -1,0 +1,16 @@
+[package]
+name = "rusera-vm-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "更新通道纯判定/清单解析/验签/遥测基座（W28-L5 移植 core-vm update 包）"
+
+[lib]
+name = "rusera_vm_update"
+path = "src/lib.rs"
+
+[dependencies]
+ring = "0.17"
+base64 = "0.22"
+serde_json = "1"

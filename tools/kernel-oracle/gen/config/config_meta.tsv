@@ -1,0 +1,34 @@
+key_count	125
+all_count	124
+game_count	101
+debug_count	7
+replace_count	16
+group_count.GAME	101
+group_count.DEBUG	7
+group_count.REPLACE	16
+value_type.BOOL.try_parse_returns_true	true
+value_type.BOOL.enum_kind	
+value_type.INT.try_parse_returns_true	true
+value_type.INT.enum_kind	
+value_type.LONG.try_parse_returns_true	true
+value_type.LONG.enum_kind	
+value_type.STRING.try_parse_returns_true	true
+value_type.STRING.enum_kind	
+value_type.CHAR.try_parse_returns_true	true
+value_type.CHAR.enum_kind	
+value_type.COLOR.try_parse_returns_true	true
+value_type.COLOR.enum_kind	
+value_type.STRING_LIST.try_parse_returns_true	true
+value_type.STRING_LIST.enum_kind	
+value_type.LONG_LIST.try_parse_returns_true	true
+value_type.LONG_LIST.enum_kind	
+value_type.TEXT_DRAWING_MODE_ENUM.try_parse_returns_true	false
+value_type.TEXT_DRAWING_MODE_ENUM.enum_kind	TEXT_DRAWING_MODE
+value_type.REDUCE_ARGUMENT_ENUM.try_parse_returns_true	false
+value_type.REDUCE_ARGUMENT_ENUM.enum_kind	REDUCE_ARGUMENT_ON_LOAD
+value_type.DISPLAY_WARNING_ENUM.try_parse_returns_true	false
+value_type.DISPLAY_WARNING_ENUM.enum_kind	DISPLAY_WARNING_FLAG
+value_type.USE_LANGUAGE_ENUM.try_parse_returns_true	false
+value_type.USE_LANGUAGE_ENUM.enum_kind	USE_LANGUAGE
+value_type.TEXT_EDITOR_TYPE_ENUM.try_parse_returns_true	false
+value_type.TEXT_EDITOR_TYPE_ENUM.enum_kind	TEXT_EDITOR_TYPE

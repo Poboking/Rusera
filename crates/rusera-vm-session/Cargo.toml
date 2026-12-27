@@ -1,0 +1,35 @@
+[package]
+name = "rusera-vm-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rusera_vm_session"
+path = "src/lib.rs"
+
+[features]
+# W15-Kernel 访问器（KernelExec::system_store/system_store_mut/rng_state_words/
+# load_rng_state_words）已在 W15 合流，默认启用：SessionSaveState 由 KernelExec 实现，
+# Session 的 save/load API 在 feature 开启时额外提供 `*_with_kernel` 便捷入口。
+default = ["w15-kernel-accessors"]
+w15-kernel-accessors = []
+
+[dependencies]
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-tables = { path = "../rusera-vm-tables" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-vm-builtins = { path = "../rusera-vm-builtins" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-host = { path = "../rusera-vm-host" }
+rusera-vm-input = { path = "../rusera-vm-input" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-vm-save = { path = "../rusera-vm-save" }
+rusera-vm-sql = { path = "../rusera-vm-sql" }
+rusera-vm-config = { path = "../rusera-vm-config" }
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+rusera-vm-rng = { path = "../rusera-vm-rng" }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system"] }

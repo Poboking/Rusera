@@ -1,0 +1,124 @@
+0	0	IgnoreCase	GAME	BOOL	大文字小文字の違いを無視する	Ignore case	BOOL:true			
+1	1	UseRenameFile	GAME	BOOL	_Rename.csvを利用する	Use _Rename.csv file	BOOL:false			
+2	2	UseReplaceFile	GAME	BOOL	_Replace.csvを利用する	Use _Replace.csv file	BOOL:true			
+3	3	UseMouse	GAME	BOOL	マウスを使用する	Use mouse	BOOL:true			
+4	4	UseMenu	GAME	BOOL	メニューを使用する	Show menu	BOOL:true			
+5	5	UseDebugCommand	GAME	BOOL	デバッグコマンドを使用する	Allow debug commands	BOOL:false			
+6	6	AllowMultipleInstances	GAME	BOOL	多重起動を許可する	Allow multiple instances	BOOL:true			
+7	7	AutoSave	GAME	BOOL	オートセーブを行なう	Make autosaves	BOOL:true			
+8	162	UseKeyMacro	GAME	BOOL	キーボードマクロを使用する	Use keyboard macros	BOOL:true			
+9	8	SizableWindow	GAME	BOOL	ウィンドウの高さを可変にする	Changeable window height	BOOL:true			
+10	9	TextDrawingMode	GAME	TEXT_DRAWING_MODE_ENUM	描画インターフェース	Drawing interface	ENUM:TEXT_DRAWING_MODE:TEXTRENDERER			
+11	11	WindowX	GAME	INT	ウィンドウ幅	Window width	INT:760		128	5000
+12	12	WindowY	GAME	INT	ウィンドウ高さ	Window height	INT:480		128	5000
+13	40	WindowPosX	GAME	INT	ウィンドウ位置X	Window X position	INT:0		0	10000
+14	41	WindowPosY	GAME	INT	ウィンドウ位置Y	Window Y position	INT:0		0	10000
+15	39	SetWindowPos	GAME	BOOL	起動時のウィンドウ位置を指定する	Fixed window starting position	BOOL:false			
+16	47	WindowMaximixed	GAME	BOOL	起動時にウィンドウを最大化する	Maximize window on startup	BOOL:false			
+17	13	MaxLog	GAME	INT	履歴ログの行数	Max history log lines	INT:5000		500	1000000
+18	14	PrintCPerLine	GAME	INT	PRINTCを並べる数	Items per line for PRINTC	INT:3		1	100
+19	15	PrintCLength	GAME	INT	PRINTCの文字数	Number of Item characters for PRINTC	INT:25		1	100
+20	16	FontName	GAME	STRING	フォント名	Font name	STRING:ＭＳ ゴシック			
+21	17	FontSize	GAME	INT	フォントサイズ	Font size	INT:18		8	144
+22	18	LineHeight	GAME	INT	一行の高さ	Line height	INT:19		8	144
+23	19	ForeColor	GAME	COLOR	文字色	Text color	COLOR:192,192,192			
+24	20	BackColor	GAME	COLOR	背景色	Background color	COLOR:0,0,0			
+25	21	FocusColor	GAME	COLOR	選択中文字色	Highlight color	COLOR:255,255,0			
+26	22	LogColor	GAME	COLOR	履歴文字色	History log color	COLOR:192,192,192			
+27	23	FPS	GAME	INT	フレーム毎秒	FPS	INT:5		1	240
+28	24	SkipFrame	GAME	INT	最大スキップフレーム数	Skip frames	INT:3			
+29	42	ScrollHeight	GAME	INT	スクロール行数	Lines per scroll	INT:1		1	10
+30	25	InfiniteLoopAlertTime	GAME	INT	無限ループ警告までのミリ秒数	Milliseconds for infinite loop warning	INT:5000		0	600000
+31	26	DisplayWarningLevel	GAME	INT	表示する最低警告レベル	Minimum warning level	INT:1			
+32	27	DisplayReport	GAME	BOOL	ロード時にレポートを表示する	Display loading report	BOOL:false			
+33	28	ReduceArgumentOnLoad	GAME	REDUCE_ARGUMENT_ENUM	ロード時に引数を解析する	Reduce argument on load	ENUM:REDUCE_ARGUMENT_ON_LOAD:NO			
+34	30	IgnoreUncalledFunction	GAME	BOOL	呼び出されなかった関数を無視する	Ignore uncalled functions	BOOL:true			
+35	31	FunctionNotFoundWarning	GAME	DISPLAY_WARNING_ENUM	関数が見つからない警告の扱い	Function is not found warning	ENUM:DISPLAY_WARNING_FLAG:IGNORE			
+36	32	FunctionNotCalledWarning	GAME	DISPLAY_WARNING_ENUM	関数が呼び出されなかった警告の扱い	Function not called warning	ENUM:DISPLAY_WARNING_FLAG:IGNORE			
+37	34	ChangeMasterNameIfDebug	GAME	BOOL	デバッグコマンドを使用した時にMASTERの名前を変更する	Change MASTER mame in debug	BOOL:true			
+38	36	ButtonWrap	GAME	BOOL	ボタンの途中で行を折りかえさない	Button wrapping	BOOL:false			
+39	37	SearchSubdirectory	GAME	BOOL	サブディレクトリを検索する	Search subfolders	BOOL:false			
+40	38	SortWithFilename	GAME	BOOL	読み込み順をファイル名順にソートする	Sort filenames	BOOL:false			
+41	35	LastKey	GAME	LONG	最終更新コード	Latest identify code	LONG:0			
+42	43	SaveDataNos	GAME	INT	表示するセーブデータ数	Save data count per page	INT:20		20	80
+43	44	WarnBackCompatibility	GAME	BOOL	eramaker互換性に関する警告を表示する	Eramaker compatibility warning	BOOL:true			
+44	45	AllowFunctionOverloading	GAME	BOOL	システム関数の上書きを許可する	Allow overriding system functions	BOOL:true			
+45	46	WarnFunctionOverloading	GAME	BOOL	システム関数が上書きされたとき警告を表示する	System function override warning	BOOL:true			
+46	48	TextEditor	GAME	STRING	関連づけるテキストエディタ	Text editor	STRING:notepad			
+47	99	EditorType	GAME	TEXT_EDITOR_TYPE_ENUM	テキストエディタコマンドライン指定	Text editor command line setting	ENUM:TEXT_EDITOR_TYPE:USER_SETTING			
+48	49	EditorArgument	GAME	STRING	エディタに渡す行指定引数	Text editor command line arguments	STRING:			
+49	50	WarnNormalFunctionOverloading	GAME	BOOL	同名の非イベント関数が複数定義されたとき警告する	Duplicated functions warning	BOOL:false			
+50	51	CompatiErrorLine	GAME	BOOL	解釈不可能な行があっても実行する	Execute error lines	BOOL:false			
+51	52	CompatiCALLNAME	GAME	BOOL	CALLNAMEが空文字列の時にNAMEを代入する	Use NAME if CALLNAME is empty	BOOL:false			
+52	60	UseSaveFolder	GAME	BOOL	セーブデータをsavフォルダ内に作成する	Use sav folder	BOOL:false			
+53	61	CompatiRAND	GAME	BOOL	擬似変数RANDの仕様をeramakerに合わせる	Imitate behavior for RAND	BOOL:false			
+54	62	CompatiDRAWLINE	GAME	BOOL	DRAWLINEを常に新しい行で行う	Always start DRAWLINE in a new line	BOOL:false	65		
+55	63	CompatiFunctionNoignoreCase	GAME	BOOL	関数・属性については大文字小文字を無視しない	Do not ignore case for functions and attributes	BOOL:false			
+56	64	SystemAllowFullSpace	GAME	BOOL	全角スペースをホワイトスペースに含める	Whitespace includes full-width space	BOOL:true			
+57	65	CompatiLinefeedAs1739	GAME	BOOL	ver1739以前の非ボタン折り返しを再現する	Reproduce wrapping behavior like in pre ver1739	BOOL:false			
+58	66	useLanguage	GAME	USE_LANGUAGE_ENUM	内部で使用する東アジア言語	Default ANSI encoding	ENUM:USE_LANGUAGE:JAPANESE			
+59	70	AllowLongInputByMouse	GAME	BOOL	ONEINPUT系命令でマウスによる2文字以上の入力を許可する	Allow long input by mouse for ONEINPUT	BOOL:false			
+60	71	CompatiCallEvent	GAME	BOOL	イベント関数のCALLを許可する	Allow CALL on event functions	BOOL:false			
+61	73	CompatiSPChara	GAME	BOOL	SPキャラを使用する	Allow SP characters	BOOL:false			
+62	67	SystemSaveInBinary	GAME	BOOL	セーブデータをバイナリ形式で保存する	Use the binary format for saving data	BOOL:false			
+63	69	CompatiFuncArgOptional	GAME	BOOL	ユーザー関数の全ての引数の省略を許可する	Allow arguments omission for user functions	BOOL:false			
+64	68	CompatiFuncArgAutoConvert	GAME	BOOL	ユーザー関数の引数に自動的にTOSTRを補完する	Auto TOSTR conversion for user function arguments	BOOL:false			
+65	72	SystemIgnoreTripleSymbol	GAME	BOOL	FORM中の三連記号を展開しない	Do not process triple symbols inside FORM	BOOL:false			
+66	74	TimesNotRigorousCalculation	GAME	BOOL	TIMESの計算をeramakerにあわせる	Imitate behavior for TIMES	BOOL:false			
+67	75	SystemNoTarget	GAME	BOOL	キャラクタ変数の引数を補完しない	Do not auto-complete arguments for character variables	BOOL:false			
+68	76	SystemIgnoreStringSet	GAME	BOOL	文字列変数の代入に文字列式を強制する	String variable assignment on valid with string expression	BOOL:false			
+69	77	UseLazyLoading	GAME	BOOL	UseLazyLoading	UseLazyLoading	BOOL:true			
+70	163	ForbidUpdateCheck	GAME	BOOL	UPDATECHECKを許可しない	Disallow UPDATECHECK	BOOL:false			
+71	164	UseERD	GAME	BOOL	ERD機能を利用する	Use ERD	BOOL:true			
+72	165	VarsizeDimConfig	GAME	BOOL	VARSIZEの次元指定をERD機能に合わせる	Imitate ERD to VARSIZE dimension specification	BOOL:false			
+73	166	CheckDuplicateIdentifier	GAME	BOOL	ERDで定義した識別子とローカル変数の重複を確認する	Check duplicate ERD identifier and private variablea	BOOL:false			
+74	167	ReplaceContinuationBR	GAME	STRING	行連結の改行コードの置換文字列	String of replacing new line code inside continuation	STRING:" "			
+75	169	DisableBeforeErrorThrow	GAME	BOOL	BEFORE_ERROR/THROWイベントを無効化する	Disable BEFORE_ERROR/THROW events	BOOL:false			
+76	200	ValidExtension	GAME	STRING_LIST	LOADTEXTとSAVETEXTで使える拡張子	Valid extensions for LOADTEXT and SAVETEXT	STRING_LIST:txt			
+77	201	ZipSaveData	GAME	BOOL	セーブデータを圧縮して保存する	Compress save data	BOOL:false			
+78	256	EnglishConfigOutput	GAME	BOOL	CONFIGファイルの内容を英語で保存する	Output English items in the config file	BOOL:false			
+79	257	EmueraLang	GAME	STRING	Emueraの表示言語	Emuera interface language	STRING:			
+80	258	EmueraIcon	GAME	STRING	Emueraのアイコンのパス	Path to a custom window icon	STRING:			
+81	259	CBUseClipboard	GAME	BOOL	表示したテキストをクリップボードにコピーする	Clipboard- Copy text to Clipboard during Game	BOOL:false			
+82	260	CBIgnoreTags	GAME	BOOL	テキスト中の<>タグを無視する	Clipboard- ignore <> tags in text	BOOL:false			
+83	261	CBReplaceTags	GAME	STRING	<>を次の文で置き換える	Clipboard- Replace <> with this	STRING:.			
+84	262	CBNewLinesOnly	GAME	BOOL	新しい行のみコピーする	Clipboard- Show new lines only	BOOL:true			
+85	263	CBClearBuffer	GAME	BOOL	画面のリフレッシュ時にクリップボードとバッファを消去する	Clipboard- Clear Buffer when game clears screen	BOOL:false			
+86	264	CBTriggerLeftClick	GAME	BOOL	左クリックをトリガーにする	Clipboard- LeftClick Trigger	BOOL:true			
+87	265	CBTriggerMiddleClick	GAME	BOOL	ホイールクリックをトリガーにする	Clipboard- MiddleClick Trigger	BOOL:false			
+88	266	CBTriggerDoubleLeftClick	GAME	BOOL	ダブルクリックをトリガーにする	Clipboard- Double Left Click Trigger	BOOL:false			
+89	267	CBTriggerAnyKeyWait	GAME	BOOL	WAITをトリガーにする	Clipboard- AnyKey Wait Trigger 	BOOL:false			
+90	268	CBTriggerInputWait	GAME	BOOL	INPUTをトリガーにする	Clipboard- Wait for Input Trigger	BOOL:true			
+91	269	CBMaxCB	GAME	INT	クリップボードに貼り付ける行数	Clipboard- Length of Clipboard	INT:25		1	200
+92	270	CBBufferSize	GAME	INT	総バッファサイズ	Clipboard- Buffer Size	INT:300		50	5000
+93	271	CBScrollCount	GAME	INT	スクロールの行数	Clipboard- Scrolled Lines per Key	INT:5		1	100
+94	272	CBMinTimer	GAME	INT	クリップボードの更新間隔(ミリ秒)	Clipboard- min time between pastes	INT:800		300	60000
+95	250	RikaiEnabled	GAME	BOOL	Rikaichanを使用する	Rikai- Enabled	BOOL:false			
+96	251	RikaiFilename	GAME	STRING	Rikaichanのファイルパス	Rikai- Dictionary Filename	STRING:Emuera-Rikai-edict.txt-eucjp			
+97	252	RikaiColorBack	GAME	COLOR	ポップアップの背景色	Rikai- Back Color	COLOR:0,0,139			
+98	253	RikaiColorText	GAME	COLOR	ポップアップの文字色	Rikai- Text Color	COLOR:255,255,255			
+99	254	RikaiUseSeparateBoxes	GAME	BOOL	翻訳中の語句を強調表示する	Rikai- Use Separate Boxes	BOOL:true			
+100	255	Ctrl_Z_Enabled	GAME	BOOL	Ctrl-Zで元に戻す機能を有効にする	Enable undo with ctrl-z	BOOL:false			
+101	100	MoneyLabel	REPLACE	STRING	お金の単位	Currency symbol	STRING:$			
+102	101	MoneyFirst	REPLACE	BOOL	単位の位置	Currency symbol position	BOOL:true			
+103	102	LoadLabel	REPLACE	STRING	起動時簡略表示	Loading message	STRING:Now Loading...			
+104	103	MaxShopItem	REPLACE	INT	販売アイテム数	Max shop item storage	INT:100			
+105	104	DrawLineString	REPLACE	STRING	DRAWLINE文字	DRAWLINE character	STRING:-			
+106	105	BarChar1	REPLACE	CHAR	BAR文字1	BAR character 1	CHAR:42			
+107	106	BarChar2	REPLACE	CHAR	BAR文字2	BAR character 2	CHAR:46			
+108	107	TitleMenuString0	REPLACE	STRING	システムメニュー0	System menu 0	STRING:最初からはじめる			
+109	108	TitleMenuString1	REPLACE	STRING	システムメニュー1	System menu 1	STRING:ロードしてはじめる			
+110	109	ComAbleDefault	REPLACE	INT	COM_ABLE初期値	Default COM_ABLE	INT:1			
+111	110	StainDefault	REPLACE	LONG_LIST	汚れの初期値	Default Stain	LONG_LIST:00218			
+112	111	TimeupLabel	REPLACE	STRING	時間切れ表示	Time up message	STRING:時間切れ			
+113	112	ExpLvDef	REPLACE	LONG_LIST	EXPLVの初期値	Default EXPLV	LONG_LIST:0142050200			
+114	113	PalamLvDef	REPLACE	LONG_LIST	PALAMLVの初期値	Default PALAMLV	LONG_LIST:01005003000100003000060000100000150000250000			
+115	114	pbandDef	REPLACE	LONG	PBANDの初期値	Default PBAND	LONG:4			
+116	115	RelationDef	REPLACE	LONG	RELATIONの初期値	Default RELATION	LONG:0			
+117	53	DebugShowWindow	DEBUG	BOOL	起動時にデバッグウインドウを表示する	Show debug window on startup	BOOL:true			
+118	54	DebugWindowTopMost	DEBUG	BOOL	デバッグウインドウを最前面に表示する	Debug window always on top	BOOL:true			
+119	55	DebugWindowWidth	DEBUG	INT	デバッグウィンドウ幅	Debug window width	INT:400			
+120	56	DebugWindowHeight	DEBUG	INT	デバッグウィンドウ高さ	Debug window height	INT:300			
+121	57	DebugSetWindowPos	DEBUG	BOOL	デバッグウィンドウ位置を指定する	Fixed debug window starting position	BOOL:false			
+122	58	DebugWindowPosX	DEBUG	INT	デバッグウィンドウ位置X	Debug window X position	INT:0			
+123	59	DebugWindowPosY	DEBUG	INT	デバッグウィンドウ位置Y	Debug window Y position	INT:0			

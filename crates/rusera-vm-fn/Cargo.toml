@@ -1,0 +1,15 @@
+[package]
+name = "rusera-vm-fn"
+version = "0.1.0"
+edition = "2021"
+description = "core/fn 运行时服务纯逻辑：背景准入、SP 兼容开关、内存读数、宿主路径/文本助手、HTML 显示数据模型"
+
+[lib]
+name = "rusera_vm_fn"
+path = "src/lib.rs"
+
+[dependencies]
+rusera-vm-config = { path = "../rusera-vm-config" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-vm-vars = { path = "../rusera-vm-vars" }

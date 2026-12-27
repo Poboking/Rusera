@@ -1,0 +1,23 @@
+[package]
+name = "rusera-vm-save-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Save host adapters, variable-store bridge and transactional slot services"
+
+[dependencies]
+flate2 = "1.1.11"
+rusera-vm-save-codec = { path = "../rusera-vm-save-codec" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-vm-vars = { path = "../rusera-vm-vars" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-vm-mod = { path = "../rusera-vm-mod" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-config = { path = "../rusera-vm-config" }
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-types = { path = "../rusera-vm-types" }
+
+[lints.rust]
+unsafe_code = "forbid"

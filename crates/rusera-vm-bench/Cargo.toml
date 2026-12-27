@@ -1,0 +1,20 @@
+[package]
+name = "rusera-vm-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kernel-bench"
+path = "src/main.rs"
+
+[dependencies]
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-tables = { path = "../rusera-vm-tables" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-present = { path = "../rusera-present" }
+frame-ir = { path = "../frame-ir" }

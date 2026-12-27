@@ -1,0 +1,12 @@
+[package]
+name = "rusera-vm-screen"
+version = "0.1.0"
+edition = "2021"
+description = "屏识别结构指纹与状态词表：ScreenKeyBuilder/ScreenVocabulary（core/screen 移植）"
+
+[lib]
+name = "rusera_vm_screen"
+path = "src/lib.rs"
+
+[dependencies]
+regex = "=1.13.2"

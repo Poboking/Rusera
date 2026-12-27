@@ -1,0 +1,52 @@
+[package]
+name = "rusera-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera Rust 原生桌面宿主：NativeSession 经 rusera-vm-session::Session 驱动会话与输入，由 rusera-present 合成 FrameIR、wgpu(canvas) 呈现，不经过 C ABI"
+
+[lib]
+name = "rusera_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusera-desktop-native"
+path = "src/bin/rusera-desktop-native.rs"
+
+[dependencies]
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-present = { path = "../rusera-present" }
+rusera-vm-session = { path = "../rusera-vm-session" }
+rusera-vm-input = { path = "../rusera-vm-input" }
+rusera-vm-host = { path = "../rusera-vm-host" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+# W17-L3：erbc 装载路径注入真实 FsGlobalSave（共享实现，原 realturn 胶水下沉）。
+rusera-vm-save = { path = "../rusera-vm-save" }
+# W17-L3：desktop 宿主装配真实 SQLite 端口（复用 L5 已存在的 RustSqlitePort；
+# qol 插件 SYSTEM_TITLE 期直接 SQL_CONNECT，需在 start_title 前就位）。
+rusera-vm-sql = { path = "../rusera-vm-sql" }
+# W17-L3：emuera.config 经 EffectiveConfig 解析后注入 SessionOptions / KernelExec
+# （GETCONFIG 键表；与 realturn driver 同口径，否则标题期 GETCONFIG "LINE HEIGHT" 空表报错）。
+rusera-vm-config = { path = "../rusera-vm-config" }
+frame-ir.workspace = true
+canvas.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+png.workspace = true
+image-webp = "0.2.5"
+# 仅用 GIF 解码（DecodeOptions/Frame）；color_quant 是编码/量化可选特性，离线缓存缺 1.1.0。
+gif = { version = "0.14", default-features = false, features = ["std", "raii_no_panic"] }
+env_logger.workspace = true
+log.workspace = true
+# 真实桌面音频：rodio(Symphonia 解码 + cpal 后端)；最新资源 sound/ 为 MP3，保留 Vorbis/WAV/FLAC 常用格式。
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "mp3", "vorbis", "wav", "flac"] }
+# TTC（TrueType Collection）字面枚举与族名：直接复用 swash/fontdb 同源成熟解析器。
+ttf-parser = "=0.25.1"
+
+[dev-dependencies]
+rusera-kernel-ffi = { path = "../rusera-kernel-ffi" }
+rusera-kernel-wire = { path = "../rusera-kernel-wire" }

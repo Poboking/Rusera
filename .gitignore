@@ -1,0 +1,8 @@
+/target/
+**/target/
+**/*.rs.bk
+**/*.pdb
+**/.DS_Store
+tools/erbcc-rs/gen/classes/
+tools/erbcc-rs/build/
+erl_crash.dump

@@ -1,0 +1,30 @@
+entity_ref.multi.decoded	pkg.alpha/AAA/0;pkg.alpha/AAA/2;pkg.alpha/BBB/1;pkg.beta/CAFÉ/0;包.甲/键/1
+entity_ref.err.emptyPkg	entity-ref packageId 为空
+entity_ref.err.lowerKey	entity-ref key 不是 canonical 形：abc
+entity_ref.err.trimKey	entity-ref key 含首尾空白： A
+entity_ref.err.dup	entity-ref 声明重复或未严格排序
+entity_ref.err.decode.short	entity-ref 声明段长度越界：9
+entity_ref.err.decode.badMagic	entity-ref 声明段魔数不符
+entity_ref.err.decode.trunc	entity-ref 声明段被截断
+sidecar.v2_min.roundtrip	1,2,3;reg=010203;virt=;graph=09ff08;chunks=pkg.a:040506;dec=;job=;decl=0
+sidecar.v3_decl.decoded	114;5;11
+sidecar.err.crc	CRC32 不符（容器损坏）
+sidecar.err.short	长度不足: 45
+sidecar.err.magic	CRC32 不符（容器损坏）
+mst1.multi.decoded	pkg.alpha/false/0/|pkg.beta/true/3/=i-1,a=shéllo,tomb=null,z=i5|包.a/false/7/k=s值,键=s
+mst1.err.badMagic	BAD_MAGIC@0:BAD_MAGIC at offset 0: Expected MST1
+mst1.v1_single.decoded	pkg.alpha/true/0/k=IntValue(value=1)
+mst1.err.v3	UNSUPPORTED_VERSION@4
+mst1.err.trailing	TRAILING_DATA@41
+r2cv.bag.decoded	pkg.a/TBL/kw/no1/i-5|pkg.a/TBL/kw/ent281474976710657/i5|pkg.a/TBL2/kw/no2/s|pkg.b/TBL/kw2/ent562954248388615/shéllo|包.a/表/关/no3/s值
+r2pk.pack.decoded	storage=01020304;size=5
+r2pk.bare.legacyDecoded	storage=4d5354310002;empty=true
+r2cv.err.short	Mod CSV 值段长度不足: 3
+r2cv.err.version	Mod CSV 版本 9 不支持（本引擎 v1）
+r2cv.err.badMagic	Mod CSV 值段魔数不符
+r2pk.err.version	Mod CSV 版本 9 不支持（本引擎 v1）
+em.dir1	foo,bar,全角名|xml1,双,|dt1,dt_bom|gmap|gx|gdt,値|smap|sx|sdtbom
+em.dir1.loadAccept	foo,bar,全角名|xml1,双,|dt1,dt_bom|gmap|gx|gdt,値|||
+em.dir1.ignoreCaseTrue.same	true
+em.dir2.breakOnDecodeFail	keep||||||||
+em.missingDir	||||||||

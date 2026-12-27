@@ -1,0 +1,28 @@
+[package]
+name = "rusera-vm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-rng = { path = "../rusera-vm-rng" }
+rusera-vm-builtins = { path = "../rusera-vm-builtins" }
+# 设置错误/通知的结构化契约来自 config；旧日文/三语渲染只留在宿主 UI 文案边界。
+rusera-vm-config = { path = "../rusera-vm-config" }
+# W25-L4 批次 C：LineBufferConsoleSink 半角格度量统一走 rusera-vm-text（CellWidth 等价）。
+rusera-vm-text = { path = "../rusera-vm-text" }
+# L34-P1-4：HTML 实体/剥标签唯一 units 核心在 rusera-vm-fn，宿主只做 String 兼容薄桥。
+rusera-vm-fn = { path = "../rusera-vm-fn" }
+# W25-L4：GCREATEFROMFILE 磁盘 PNG 真实解码入共享图形池（离线 cache 已锁 0.18.1，
+# 纯 Rust/MIT-Apache；png 本就是 desktop/wgpu 传递依赖，不新增锁条目）。
+png = "0.18"
+
+[dev-dependencies]
+# W17-L5：真实 RustSqlitePort 经 HostBundle 注入的端到端接线测试（仅测试期，无环）。
+rusera-vm-sql = { path = "../rusera-vm-sql" }
+
+[lints.rust]
+unsafe_code = "forbid"

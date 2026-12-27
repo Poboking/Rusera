@@ -1,0 +1,20 @@
+[package]
+name = "vm-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera VM 原生装载/扁平语句编码出口：直读 .erbc 记录并产出与 Kotlin 逐槽同形的扁平语句块"
+
+[lib]
+name = "rusera_vm_native"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "flat_parity_dump"
+path = "src/flat_parity_dump.rs"
+
+[dependencies]
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+jni.workspace = true
+memmap2 = "0.9"

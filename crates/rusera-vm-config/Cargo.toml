@@ -1,0 +1,17 @@
+[package]
+name = "rusera-vm-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ERB-visible configuration model: ConfigKey/Value/Spec, ConfigStore, emuera.config parser/writer, EffectiveConfig"
+
+[lib]
+name = "rusera_vm_config"
+path = "src/lib.rs"
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-vm-text = { path = "../rusera-vm-text" }

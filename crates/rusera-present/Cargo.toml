@@ -1,0 +1,18 @@
+[package]
+name = "rusera-present"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera 呈现抽象（M6）：DisplaySnapshot 模型 + DisplaySource/Presenter trait + FrameIR 帧合成，把内核状态与 canvas/wgpu 隔开"
+
+[lib]
+name = "rusera_present"
+path = "src/lib.rs"
+
+[dependencies]
+frame-ir.workspace = true
+# 列宽唯一真源：半角判定直接复用 rusera-vm-text::width（避免 present 估算与内核列宽分叉）。
+rusera-vm-text = { path = "../rusera-vm-text" }
+# 角色显示数据家族的唯一语义枚举在最低公共端口层（host/present 共用，无 present↔host 依赖）。
+rusera-vm-ports = { path = "../rusera-vm-ports" }

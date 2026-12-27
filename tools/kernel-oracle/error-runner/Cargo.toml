@@ -1,0 +1,17 @@
+[package]
+name = "error-vectors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone oracle harness: lives inside the android tree but outside the
+# crates/ workspace so it can be built against the in-tree table crate without
+# editing crates/Cargo.toml.
+[workspace]
+
+[[bin]]
+name = "error-vectors"
+path = "main.rs"
+
+[dependencies]
+rusera-vm-tables = { path = "../../../crates/rusera-vm-tables" }

@@ -1,0 +1,14 @@
+[package]
+name = "rusera-vm-save-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure Emuera save container/text/value codec and in-memory entity kernel"
+
+[dependencies]
+flate2 = "1.1.11"
+rusera-vm-text = { path = "../rusera-vm-text" }
+
+[lints.rust]
+unsafe_code = "forbid"

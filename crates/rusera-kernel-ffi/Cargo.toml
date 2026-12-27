@@ -1,0 +1,113 @@
+[package]
+
+name = "rusera-kernel-ffi"
+
+version = "0.1.0"
+
+edition = "2021"
+
+license = "MIT OR Apache-2.0"
+
+publish = false
+
+description = "rusera Rust 内核 C ABI 1.0 的 FFI 导出面（单线程句柄、wire 命令分发、固定错误缓冲）"
+
+
+
+[lib]
+
+name = "rusera_kernel_ffi"
+
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+
+
+[features]
+
+# C ABI 1.0 导出面（`extern "C"` 符号 + 头文件对照）。**当前默认开**：保留供
+
+# - `rusera-desktop/tests/parity.rs` 与 `tests/w16_display_consumer.rs` 的 C ABI 对照对拍
+
+#   （C ABI 桥 vs Kotlin golden / wire 块 → desktop 显示模型）、
+
+# - 可选的 C ABI 嵌入/调试面、与 `include/rusera_kernel.h` 的对照桥；
+
+# 生产 Rust 宿主（`rusera-desktop`）不依赖本 crate（仅 dev-dependency）。
+
+#
+
+# 退场（W6 契约 / `docs/agent/RECON-W6-ENTRY.md` §4）：等 `rusera-present::RETIREMENT_GATES`
+
+# 三门全 `true`（双路等价为生产全路径口径、Rust 桌面成为默认、Android 薄壳已切到 Rust 内核）
+
+# 之后，才执行「把 `c-abi` 移出 default」：即改为 `default = []`（`c-abi` 仍保留为显式开启的
+
+# 可选 feature，供对照/嵌入/测试使用）。**W6 不翻此门**：当前 `default` 仍为 `["c-abi"]`。
+
+#
+
+# `--no-default-features` 只留 Rust 侧句柄/分发代码（`handle`/`error`），不导出 `extern "C"`
+
+# 符号（`src/lib.rs` 里 `exports` 模块整体被 `#[cfg(feature = "c-abi")]` 门控）。
+
+default = ["c-abi"]
+
+# C ABI 默认宿主带真实文件系统/保存端口（`std-fs`）；`--no-default-features`
+# 得到只含内存分发/错误映射的可移植 Rust 核心，直接 std::fs/FsSavePort 调用不编译。
+c-abi = ["std-fs"]
+
+# 宿主文件系统边界（`src/host_fs.rs`）：真实文件探测、侧车 canonical 校验、
+# FsSavePort 工厂。关闭后这些入口明确返回 Unsupported/不支持，不静默成功。
+std-fs = []
+
+# 仅测试/基准显式开启的句柄状态探针；不进默认生产构建。
+test-hooks = []
+
+[dependencies]
+
+rusera-vm-types = { path = "../rusera-vm-types" }
+
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+
+rusera-vm-session = { path = "../rusera-vm-session" }
+rusera-vm-host = { path = "../rusera-vm-host" }
+
+rusera-vm-config = { path = "../rusera-vm-config" }
+
+rusera-vm-input = { path = "../rusera-vm-input" }
+
+rusera-vm-save = { path = "../rusera-vm-save" }
+
+rusera-kernel-wire = { path = "../rusera-kernel-wire" }
+
+[[example]]
+
+name = "m0_driver"
+
+path = "examples/m0_driver.rs"
+
+required-features = ["c-abi"]
+
+[[example]]
+
+name = "display_bench"
+
+path = "examples/display_bench.rs"
+
+required-features = ["c-abi", "test-hooks"]
+
+
+
+[[example]]
+
+name = "m0_real_driver"
+
+path = "examples/m0_real_driver.rs"
+
+required-features = ["c-abi"]

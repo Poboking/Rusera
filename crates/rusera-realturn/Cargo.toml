@@ -1,0 +1,30 @@
+[package]
+name = "rusera-realturn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "W2-E2E：真实 erbc 回合驱动（标题→新游戏→首屏）的 Rust 采集腿：按脚本喂输入，产出与 desktop-turn golden 同 schema 的 events.jsonl / state.json"
+
+[[bin]]
+name = "realturn-driver"
+path = "src/main.rs"
+
+[dependencies]
+rusera-vm-types = { path = "../rusera-vm-types" }
+rusera-vm-ir = { path = "../rusera-vm-ir" }
+rusera-vm-runtime = { path = "../rusera-vm-runtime" }
+rusera-vm-exec = { path = "../rusera-vm-exec" }
+rusera-vm-ports = { path = "../rusera-vm-ports" }
+rusera-vm-config = { path = "../rusera-vm-config" }
+rusera-vm-save = { path = "../rusera-vm-save" }
+rusera-vm-store = { path = "../rusera-vm-store" }
+rusera-vm-session = { path = "../rusera-vm-session" }
+rusera-vm-sql = { path = "../rusera-vm-sql" }
+rusera-vm-host = { path = "../rusera-vm-host" }
+rusera-vm-input = { path = "../rusera-vm-input" }
+rusera-vm-tables = { path = "../rusera-vm-tables" }
+rusera-vm-text = { path = "../rusera-vm-text" }
+rusera-dbg = { path = "../rusera-dbg" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

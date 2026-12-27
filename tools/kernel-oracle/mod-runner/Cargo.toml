@@ -1,0 +1,19 @@
+[package]
+name = "mod-vectors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone oracle harness: lives inside the android tree but outside the
+# crates/ workspace so it can be built against the in-tree crates without
+# editing crates/Cargo.toml. Same shape as error-runner / dt-runner.
+[workspace]
+
+[[bin]]
+name = "mod-vectors"
+path = "main.rs"
+
+[dependencies]
+rusera-mod-wasm = { path = "../../../crates/rusera-mod-wasm" }
+rusera-mod-sdk = { path = "../../../crates/rusera-mod-sdk" }
+serde_json = "=1.0.157"

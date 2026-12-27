@@ -1,0 +1,11 @@
+[package]
+name = "rusera-vm-compat"
+version = "0.1.0"
+edition = "2021"
+description = "eraTW 引擎兼容档案：EngineFamily 方言、函数/命令名集合、语料身份、原生插件账本（core/compat 移植）"
+
+[lib]
+name = "rusera_vm_compat"
+path = "src/lib.rs"
+
+[dependencies]

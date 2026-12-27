@@ -1,0 +1,11 @@
+[package]
+name = "rusera-vm-asset"
+version = "0.1.0"
+edition = "2021"
+description = "资产索引纯域层：AssetKey/Origin/Owner/Claim/Index 与 asset-index.v1.json 规范编解码（core/asset 移植）"
+
+[lib]
+name = "rusera_vm_asset"
+path = "src/lib.rs"
+
+[dependencies]

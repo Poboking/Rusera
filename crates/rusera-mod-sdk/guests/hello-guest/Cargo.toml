@@ -1,0 +1,24 @@
+[package]
+name = "hello-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# 打开后编译出 state_schema = 2 的同一份 guest（语义迁移的热替换目标）。
+state-v2 = []
+
+[dependencies]
+rusera-mod-sdk = { path = "../../../rusera-mod-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 1
+
+[workspace]

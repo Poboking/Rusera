@@ -1,0 +1,19 @@
+[package]
+name = "rusera-vm-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rusera VM 内核装载面：erbc v2 只读容器/串池/侧车解码、BootMeta、块内扁平 IR、BlockWindow 预算"
+
+[lib]
+name = "rusera_vm_ir"
+path = "src/lib.rs"
+
+[dependencies]
+# 对齐私有快照：以 u64 缓冲承载 erbc 字节，段 5 指令可经 bytemuck 安全零拷贝视图读取
+# （避免为 Inst 再复制 86 MB，也避免未对齐裸指针转换）；workspace 已锁定 1.25。
+bytemuck = { workspace = true }
+# [W24-L3] stmt.idx 记录区 CRC32 校验走硬件加速（与自定义表驱动 crc32 同 ISO-HDLC 多项式，
+# 结果逐位一致；crc32fast 已在 workspace lock 内、MIT/Apache-2.0、无新传递依赖）。
+crc32fast = "1.5"

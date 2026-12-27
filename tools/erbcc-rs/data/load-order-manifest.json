@@ -1,0 +1,95 @@
+{
+  "schema": "r9-a-load-order-manifest-v1",
+  "generatedAt": "2026-12-27T13:57:03.953Z",
+  "corpusRoot": "D:\\work\\workspace\\workspace-android\\tools\\erbcc\\build\\corpus-staging\\42ae9e79a9b1340e\\ERB",
+  "kotlinReference": {
+    "class": "com.rusera.port.core.frontend.LabelTable$Companion",
+    "methods": [
+      "loadOrder(Path,SymbolConfig)",
+      "erhOrder(Path,SymbolConfig)"
+    ],
+    "symbolConfigDefaults": {
+      "ignoreCase": true,
+      "sortFilenames": true,
+      "debugMode": false,
+      "collator": "JA_JP"
+    },
+    "erbCount": 4300,
+    "erhCount": 217,
+    "erbPlusErhTotal": 4517,
+    "hashDirsContainingHash": 0,
+    "erbOrderSha256": "a816236b275fe3bd06b44b70b4cfbd4569bae86ccea828053a24ad7d3e7fda84",
+    "erhOrderSha256": "3319d9c44ce6c1a2a1a3acf6b89e0c1d77b0f824d21fda7f0bbb9d1649ad8550",
+    "erbFirst3": [
+      "ANOTHER_TALK.ERB",
+      "BATTLE.ERB",
+      "CHARA_LIST.ERB"
+    ],
+    "erbLast3": [
+      "魔改内容/TRANSLATION/OBJ及其他.ERB",
+      "魔改内容/TRANSLATION/SYNONYMS_CN.ERB",
+      "魔改内容/示例函数/PLAY_GOMOKU.ERB"
+    ],
+    "erhFirst3": [
+      "DIM_als.ERH",
+      "DIM.ERH",
+      "EJAC_EVENT.ERH"
+    ],
+    "erhLast3": [
+      "魔改内容/qol/qol_PHARMACY.ERH",
+      "魔改内容/qol/QOL_USERCOM.ERH",
+      "魔改内容/qol/qol_指令相关.ERH"
+    ]
+  },
+  "collator": {
+    "locale": "ja_JP",
+    "strength": "TERTIARY",
+    "collatorClass": "java.text.RuleBasedCollator",
+    "jdkVersion": "17.0.21.1",
+    "jdkRuntimeVersion": "17.0.21.1+2",
+    "jdkVendor": "Eclipse Adoptium",
+    "keyEncoding": "Collator.getCollationKey(name).toByteArray() unsigned-byte lex order",
+    "keyByteOrderEqualsCompare": true,
+    "perDirCheckedNames": 5449,
+    "perDirCheckedDirs": 530,
+    "distinctNamesChecked": 5145,
+    "globalDistinctEquiv": true
+  },
+  "inputHashes": {
+    "comparedNameSetSha256": "b5e3f4e0f6914a906d9bb8e561e0a749ed1bb9fe22977d20f9cdaaa763fc57cc",
+    "corpusAllFilesPathSetSha256": "f283fdc4cea790d88fd504e6c302032df101b68d5d99753d2430ed611a5d4025",
+    "corpusErbErhPathSetSha256": "b43f597514ef46bc1fc52cac468693ad6f637ee209962813e99f8af6439a18f5",
+    "inputFingerprintSha256": "8038beffd50d57f71a7db959da1ab64a9db7261269c59e80695381018732d7a7"
+  },
+  "artifactHashes": {
+    "load-order-erb.txt": "a816236b275fe3bd06b44b70b4cfbd4569bae86ccea828053a24ad7d3e7fda84",
+    "load-order-erh.txt": "3319d9c44ce6c1a2a1a3acf6b89e0c1d77b0f824d21fda7f0bbb9d1649ad8550",
+    "ja-jp-collation-keys.tsv": "c920d72ca8c6e6079c7053e800ade5941c0af769343f038d6aeffcc82c08c79e"
+  },
+  "keyTableUnion": {
+    "mode": "union（读现有表 + 只为表外名字算键 + 追加写回；老条目逐字节保留）",
+    "generator": "gen/CollationKeyMerge.java + gen/merge-collation-keys.ps1（只依赖 JDK，不依赖 Kotlin jar）",
+    "base": 5211,
+    "added": 313,
+    "total": 5524,
+    "contributions": [
+      {
+        "corpus": "reference-editionrusera4.980/ERB",
+        "added": 53,
+        "note": "4.980（canonical 编译基准）的全部表外名字：文件 + 目录（git 历史里的 4.981 快照是 base）"
+      },
+      {
+        "corpus": "D:/Game/game-resources/ERB",
+        "added": 313,
+        "note": "最新蛇版 20261220 / eraTW 4.981 的全部表外文件与目录名；由官方 CollationKeyMerge.java 在 JDK17 ja-JP TERTIARY 下追加，旧 5211 条逐字节保留"
+      }
+    ],
+    "keysTsvSha256": "c920d72ca8c6e6079c7053e800ade5941c0af769343f038d6aeffcc82c08c79e",
+    "preservedExactly": true
+  },
+  "generator": {
+    "javaSource": "gen/LoadOrderDump.java",
+    "runner": "gen/dump-load-order.ps1",
+    "note": "runtime/build of erbcc-rs does NOT require JVM; data/ is frozen"
+  }
+}
