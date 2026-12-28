@@ -57,6 +57,10 @@ The renderer is intentionally not a separate repository: kernel, frame contract,
 
 `specs/` contains machine-readable contracts for bytecode, ISA, built-ins, variables, RNG, save/patch formats, and engine profiles. Behavioral claims are anchored against the reference Emuera implementation and verified by focused unit, golden, and differential tests. Compatibility notes name games only as test profiles; they are not engine API namespaces.
 
+## Contributing
+
+Issues and pull requests are reviewed manually by maintainers — there is no automated triage or merge bot. See [CONTRIBUTING.md](CONTRIBUTING.md) for where changes belong, build and targeted-test commands, and the help guidelines; report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Third-party dependencies retain their own licenses.

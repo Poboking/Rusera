@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a compiler, kernel, save/patch, presentation, bindings, or desktop-host defect
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. This repository covers the **Rust engine, compiler, native bindings, presentation, and desktop host**.
+        - Kotlin/JVM engine and differential oracle: [Kotera Issues](https://github.com/Poboking/Kotera/issues)
+        - Android app (APK, UI, save import/export): [EraTW Pocket Issues](https://github.com/Poboking/eratw-pocket/issues)
+        - Batch packaging of third-party ERA games: [EraPorter Issues](https://github.com/Poboking/EraPorter/issues)
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Compiler (tools/erbcc-rs)
+        - Kernel / VM execution (rusera-vm-exec, builtins, vars)
+        - Config / RNG / engine profiles
+        - Save / patch / store codecs
+        - Presentation (frame-ir, canvas, rusera-present)
+        - Native bindings (FFI/JNI, kernel wire)
+        - Desktop reference host (rusera-desktop)
+        - Other / unsure
+      default: 0
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Rusera commit or version
+      placeholder: e.g. main commit SHA, or the host app version if bundled
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Engine profile
+      options:
+        - snake_4981 (eraTW 4.981 / Skia family)
+        - em_ee_1824_v22 (EM + EE family)
+        - v24_1824 (Emuera 1.824 family)
+        - Not sure / not profile-specific
+      default: 0
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest ERB snippet, CLI command, or host steps that trigger the defect
+      render: erb
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior (PC Emuera reference)
+      description: Name the reference engine/version (e.g. Emuera 1.824, snake 4.981, EM+EE) and what it does
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error text, CodeEE, state/variable differences, or wrong frame output
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / environment
+      description: rustc/cargo version, OS, full error output, specs entry or suspected source anchor
+      render: shell
+    validations:
+      required: false

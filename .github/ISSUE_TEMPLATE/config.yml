@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Kotlin/JVM engine and differential oracle (Kotera)
+    url: https://github.com/Poboking/Kotera/issues/new/choose
+    about: Kotlin engine behavior, specs, and Kotlin-side compatibility issues
+  - name: Android app — APK, UI, saves, Mod host (EraTW Pocket)
+    url: https://github.com/Poboking/eratw-pocket/issues/new/choose
+    about: Installation, asset unpacking, touch UI, save import/export, Android crashes
+  - name: Batch packaging and per-game ports (EraPorter)
+    url: https://github.com/Poboking/EraPorter/issues/new/choose
+    about: Batch packaging scripts, EraPorter Studio, per-game compatibility declarations
