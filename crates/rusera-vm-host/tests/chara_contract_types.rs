@@ -29,7 +29,7 @@ fn contract_types_are_type_identical_across_ports_and_every_host_path() {
     );
     assert_eq!(
         TypeId::of::<PortsStatEntry>(),
-        TypeId::of::<rusera_vm_host::w28_l1_chara_display::CharaStatEntry>()
+        TypeId::of::<rusera_vm_host::chara_display::CharaStatEntry>()
     );
 
     assert_eq!(TypeId::of::<PortsPalamEntry>(), TypeId::of::<HostPalamEntry>());
@@ -39,7 +39,7 @@ fn contract_types_are_type_identical_across_ports_and_every_host_path() {
     );
     assert_eq!(
         TypeId::of::<PortsPalamEntry>(),
-        TypeId::of::<rusera_vm_host::w28_l1_chara_display::CharaPalamEntry>()
+        TypeId::of::<rusera_vm_host::chara_display::CharaPalamEntry>()
     );
 
     assert_eq!(TypeId::of::<PortsKind>(), TypeId::of::<HostKind>());
@@ -49,7 +49,7 @@ fn contract_types_are_type_identical_across_ports_and_every_host_path() {
     );
     assert_eq!(
         TypeId::of::<PortsKind>(),
-        TypeId::of::<rusera_vm_host::w28_l1_chara_display::CharaDataKind>()
+        TypeId::of::<rusera_vm_host::chara_display::CharaDataKind>()
     );
 }
 

@@ -9,8 +9,8 @@
 //! 异步 SharpCall 契约（禁改面），本文件不造假泵。
 //!
 //! 语义锚：
-//! - `CharaDisplayStore`：host `w28_l1_chara_display.rs:70-152`（PRINT_ABL/TALENT/MARK/EXP/PALAM 投影）；
-//! - `AsyncWaitCore`：host `w25_l4/async_wait.rs:72-162`（双截止 + 取消令牌纯决策核）；
+//! - `CharaDisplayStore`：host `chara_display.rs:70-152`（PRINT_ABL/TALENT/MARK/EXP/PALAM 投影）；
+//! - `AsyncWaitCore`：host `host_logic/async_wait.rs:72-162`（双截止 + 取消令牌纯决策核）；
 //! - `SavePort`：`rusera-vm-ports/src/save.rs:49-57`（槽位字节端口，FsSavePort/headless 内存端口）；
 //! - `GameDataResetPort`：gotoTitle 的 `store.resetData` 接缝（C# `ProcessRuntime.kt` gotoTitle 段）。
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rusera_vm_host::w25_l4::async_dispatcher::AsyncStreamSink;
+use rusera_vm_host::host_logic::async_dispatcher::AsyncStreamSink;
 use rusera_vm_host::{
     AsyncWaitCore, AsyncWaitOutcome, CharaDataKind, CharaDisplaySnapshot, CharaDisplayStore,
     CharaPalamEntry, CharaStatEntry,
@@ -347,7 +347,7 @@ impl SessionHostPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusera_vm_host::w25_l4::async_dispatcher::NoopStreamSink;
+    use rusera_vm_host::host_logic::async_dispatcher::NoopStreamSink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

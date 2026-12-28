@@ -667,7 +667,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
             // ===== W28-L1：W27-L2 显示族 + W27-L5 系统族生产降级臂补齐 =====
             // BAR/BARL（Kotlin StatementExecutor.kt:467-476；ArgBuilders.kt:682-688 SP_BAR；
             // C# ExpressionMediator.cs:130-159 CreateBar）：tag16 U32x3[value,max,length]，
-            // exec w27_l2_display.rs:83-84 kind40/41（BARL 末尾换行）。
+            // exec display_commands.rs:83-84 kind40/41（BARL 末尾换行）。
             "BAR" => {
                 let [a, b, c] = self.lower_w19_terms(st, pc, 3)?;
                 out.push(PendingStmt {
@@ -693,7 +693,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                 });
             }
             // SETBGCOLORBYNAME（Kotlin StatementExecutor.kt:489-492；exec kind42
-            // w27_l2_display.rs:85）：单字符串表达式，复用 plain-expr 常量/节点降级。
+            // display_commands.rs:85）：单字符串表达式，复用 plain-expr 常量/节点降级。
             "SETBGCOLORBYNAME" => {
                 let stmt =
                     self.lower_w19_plain_expr(st, pc, OP_W19_LONG, |expr| PendingSite::W19Long {

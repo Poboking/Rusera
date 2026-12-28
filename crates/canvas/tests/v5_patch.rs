@@ -87,8 +87,8 @@ fn v5_full(id: u64, pixels: &[u8]) -> Vec<u8> {
 }
 
 /// 一帧只带一条 DIRTY 补丁（v5）。
-#[allow(clippy::too_many_arguments)]
-fn v5_patch(
+/// 帧补丁几何参数（归组避免测试辅助函数参数过多）。
+struct PatchSpec {
     id: u64,
     tex_w: u16,
     tex_h: u16,
@@ -96,8 +96,10 @@ fn v5_patch(
     y: u16,
     w: u16,
     h: u16,
-    pixels: &[u8],
-) -> Vec<u8> {
+}
+
+fn v5_patch(spec: PatchSpec, pixels: &[u8]) -> Vec<u8> {
+    let PatchSpec { id, tex_w, tex_h, x, y, w, h } = spec;
     let mut b = FrameBuilder::new_v5(W, H);
     b.background(BG);
     b.upload_dirty_rgba8(id, tex_w, tex_h, x, y, w, h, pixels);
@@ -126,7 +128,7 @@ fn dirty_patch_writes_subregion_and_preserves_accounting() {
 
     // 在 (4,5) 写 3×2 的绿色块。
     let patch = solid(3, 2, GREEN);
-    let s2 = render(&mut c, &v5_patch(id, W as u16, H as u16, 4, 5, 3, 2, &patch));
+    let s2 = render(&mut c, &v5_patch(PatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 4, y: 5, w: 3, h: 2 }, &patch));
     assert_eq!(s2.image_patches, 1, "一条 DIRTY 补丁计一次");
     assert_eq!(s2.image_patch_misses, 0);
     assert_eq!(s2.image_uploads, 0, "补丁不算整幅上传");
@@ -237,7 +239,7 @@ fn dirty_patch_dimension_mismatch_is_miss_without_touching_pixels() {
     let before = c.read_pixels();
 
     // 条目是 16×16，但补丁声明的目标全尺寸是 8×8（且在 8×8 内合法）：全尺寸不符 ⇒ Miss。
-    let bytes = v5_patch(id, 8, 8, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let bytes = v5_patch(PatchSpec { id: id, tex_w: 8, tex_h: 8, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     let s = render(&mut c, &bytes);
     assert_eq!(s.image_patches, 0);
     assert_eq!(s.image_patch_misses, 1);
@@ -285,7 +287,7 @@ fn dirty_patch_non_rgba8_storage_is_miss() {
     let gen0 = c.images().generation_of(handle);
 
     // 全尺寸匹配，但存储类不是 Rgba8 ⇒ Miss（绝不能对压缩纹理 write_texture）。
-    let bytes = v5_patch(handle, W as u16, H as u16, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let bytes = v5_patch(PatchSpec { id: handle, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     let s = render(&mut c, &bytes);
     assert_eq!(s.image_patches, 0);
     assert_eq!(s.image_patch_misses, 1);
@@ -391,7 +393,7 @@ fn dirty_patch_rebuilds_mip_chain_content() {
 
     // 把左半改绿：mip 高层同区域必须不再是旧红色。
     let patch = solid(W / 2, H, GREEN);
-    let s = render(&mut c, &v5_patch(id, W as u16, H as u16, 0, 0, (W / 2) as u16, H as u16, &patch));
+    let s = render(&mut c, &v5_patch(PatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: (W / 2) as u16, h: H as u16 }, &patch));
     assert_eq!(s.image_patches, 1);
     assert_eq!(c.images().mip_stale_of(id), Some(false), "补丁后 stale 必须清零");
     let after = c.images().mip_pixel_of(id, 2, 0, 0).expect("补丁后 mip");

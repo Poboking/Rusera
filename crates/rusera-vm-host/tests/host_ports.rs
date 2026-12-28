@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rusera_vm_host::w25_l4::{
+use rusera_vm_host::host_logic::{
     admit, estimate_peak, is_color_block_label, is_generous, palette_swatch_mask,
     prefer_same_origin, reserve_bytes, spendable_bytes, split_button, BeginAfterPreflight,
     BeginError, BusyIndicator, DemoteAdmission, HostEvent, HostEventCodec, HostEventRing,

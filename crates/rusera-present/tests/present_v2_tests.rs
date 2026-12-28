@@ -21,20 +21,20 @@ fn snap_lines(lines: &[&str], generation: u64) -> DisplaySnapshot {
 
 // ---------- 模型 ----------
 
-/// 固有入口（desktop 现状）与 `&mut dyn Composer` 多态入口共用同一实现：首帧、reset 后
-/// 再合成、config 读数必须完全一致（兼容层不允许成为第二份逻辑）。
+/// 固有入口的 compose / compose_at / reset 必须共用同一实现：首帧、reset 后
+/// 再合成、config 读数必须完全一致。
 #[test]
-fn inherent_and_trait_composer_paths_share_single_impl() {
+fn composer_inherent_paths_share_single_impl() {
     let snap = snap_lines(&["alpha", "beta"], 7);
     let mut direct = ConsoleFrameComposer::new(cfg());
     let mut poly = ConsoleFrameComposer::new(cfg());
 
     let a = direct.compose(&snap);
-    let b = (&mut poly as &mut dyn Composer).compose(&snap);
+    let b = poly.compose(&snap);
     assert_eq!(a.bytes, b.bytes, "first frame must be byte-identical");
 
     let a = direct.compose_at(&snap, 1234);
-    let b = (&mut poly as &mut dyn Composer).compose_at(&snap, 1234);
+    let b = poly.compose_at(&snap, 1234);
     assert_eq!(
         a.bytes, b.bytes,
         "external-clock frame must be byte-identical"
@@ -42,17 +42,17 @@ fn inherent_and_trait_composer_paths_share_single_impl() {
 
     assert_eq!(
         direct.config().canvas_width,
-        (&poly as &dyn Composer).config().canvas_width
+        poly.config().canvas_width
     );
     assert_eq!(
         direct.config().line_height_px,
-        (&poly as &dyn Composer).config().line_height_px
+        poly.config().line_height_px
     );
 
     direct.reset();
-    (&mut poly as &mut dyn Composer).reset();
+    poly.reset();
     let a = direct.compose(&snap);
-    let b = (&mut poly as &mut dyn Composer).compose(&snap);
+    let b = poly.compose(&snap);
     assert_eq!(a.bytes, b.bytes, "reset through either path must match");
 }
 
@@ -947,7 +947,7 @@ fn generation_tracker_plan_skip_and_force() {
     assert!(e1.is_present());
     assert_eq!(e1.tag(), "Present");
     assert_eq!(tracker.presented_generation(), Some(1));
-    assert_eq!(tracker.dirty().len(), 2);
+    assert_eq!(f1.dirty.len(), 2);
 
     // 同内容同代次：合成无脏 → 跳过。
     let f2 = composer.compose(&snap);
@@ -1059,7 +1059,7 @@ fn snapshot_canvas_override_and_composer_trait_object() {
         .collect();
     let mut composer = ConsoleFrameComposer::new(cfg());
     {
-        let c: &mut dyn Composer = &mut composer;
+        let c = &mut composer;
         let f = c.compose(&snap);
         assert_eq!(f.text_runs, 7);
         assert_eq!(f.scroll_top, 0);

@@ -138,8 +138,6 @@ pub struct DirtyLine {
 /// 非行级屏幕脏区的种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirtyKind {
-    /// 可视行内容（文本/样式/行背景）变化；与 [`ComposedFrame::dirty`] 同一批槽位。
-    Line,
     /// 光标移动/显隐（旧位置与新位置各一条）。
     Cursor,
     /// 整屏背景/默认色变化（保留）。
@@ -383,17 +381,6 @@ fn emit_gfx_quad(
     });
     drawn = true;
     (uploaded, drawn)
-}
-
-/// 合成器统一口径（宿主只看这一口）。
-pub trait Composer {
-    /// 以快照自带时钟合成一帧。
-    fn compose(&mut self, snapshot: &DisplaySnapshot) -> ComposedFrame;
-    /// 以外部确定性时钟 `now_ms` 合成一帧（光标闪烁/动画驱动）。
-    fn compose_at(&mut self, snapshot: &DisplaySnapshot, now_ms: u64) -> ComposedFrame;
-    fn config(&self) -> &ComposerConfig;
-    /// 清空上一帧记忆（下次合成整屏脏）。
-    fn reset(&mut self);
 }
 
 /// 已解析的一段样式区间（UTF-16 下标 `[start, end)`）。
@@ -1736,27 +1723,6 @@ impl ConsoleFrameComposer {
             dirty_regions,
             button_rects: buttons,
         }
-    }
-}
-
-/// **兼容适配层（唯一实现仍在固有方法）**：trait 四个方法只做静态转发，不复制任何合成/重置
-/// 逻辑。这样 desktop 的固有方法调用点无需修改，而 `&mut dyn Composer` 多态调用仍可用；
-/// `inherent_and_trait_composer_paths_share_single_impl` 回归钉住两条路径逐字节一致。
-impl Composer for ConsoleFrameComposer {
-    fn compose(&mut self, snapshot: &DisplaySnapshot) -> ComposedFrame {
-        ConsoleFrameComposer::compose(self, snapshot)
-    }
-
-    fn compose_at(&mut self, snapshot: &DisplaySnapshot, now_ms: u64) -> ComposedFrame {
-        ConsoleFrameComposer::compose_at(self, snapshot, now_ms)
-    }
-
-    fn config(&self) -> &ComposerConfig {
-        ConsoleFrameComposer::config(self)
-    }
-
-    fn reset(&mut self) {
-        ConsoleFrameComposer::reset(self);
     }
 }
 

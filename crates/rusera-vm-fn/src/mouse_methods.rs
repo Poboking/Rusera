@@ -2,7 +2,7 @@
 //!
 //! 其余 MOUSE 族函数已在运行时层落地，不在本 crate 重复：
 //! - `mouseState(c)` / `mousePositionValue` / `mouseButtonValue` →
-//!   [`rusera_vm_host::w26_l4_mouse_state::MouseState`]（`rusera-vm-host/src/w26_l4_mouse_state.rs:37`
+//!   [`rusera_vm_host::mouse_state::MouseState`]（`rusera-vm-host/src/mouse_state.rs:37`
 //!   的 `mouse_x`/`mouse_y`/`refresh_pointing_for_button`/`button_value`），经 `InputPort` 取宿主现场；
 //! - `registerMouseMethods` 注册闭包依赖 `BuiltinRegistry`/`BuiltinContext`/`Value` 与 exec 派发，
 //!   且 `builtins/**`、`exec/dispatch.rs` 属本 lane 禁改面 → 写进交付「需接线」。

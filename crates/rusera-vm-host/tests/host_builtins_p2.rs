@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use rusera_vm_host::w25_l4::{
+use rusera_vm_host::host_logic::{
     decode_png_rgba, encode_png_demote, AsyncCancelRegistry, CancellationToken, HostEventCodec,
     ByteLimit, HeapLimit, MemoryBudget, MemoryGovernor, MemoryLedger, RuntimeAux,
 };
@@ -95,7 +95,7 @@ struct ReentrantToken {
     cancelled: std::sync::atomic::AtomicBool,
 }
 
-impl rusera_vm_host::w25_l4::CancellationToken for ReentrantToken {
+impl rusera_vm_host::host_logic::CancellationToken for ReentrantToken {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -112,7 +112,7 @@ impl rusera_vm_host::w25_l4::CancellationToken for ReentrantToken {
             let _ = reg.cancel_active("nested");
         }
     }
-    fn throw_if_cancelled(&self) -> Result<(), rusera_vm_host::w25_l4::AsyncCancelled> {
+    fn throw_if_cancelled(&self) -> Result<(), rusera_vm_host::host_logic::AsyncCancelled> {
         Ok(())
     }
 }

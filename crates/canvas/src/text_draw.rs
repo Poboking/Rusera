@@ -31,6 +31,15 @@ pub struct TextRunGeometry {
     pub lines: u32,
 }
 
+/// Ruby 注音阶段的本段输入（合并几何/可见性参数，避免函数参数膨胀）。
+struct RubyEmitCtx<'a, 'f> {
+    frame: &'a Frame<'f>,
+    ri: usize,
+    layout: &'a TextLayout,
+    run: TextRun,
+    has_visible_glyph: bool,
+}
+
 /// 一次 v4 文本提交的诊断读数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TextDrawReport {
@@ -342,13 +351,15 @@ impl Canvas {
         );
         report.runs += 1;
         self.emit_ruby_annotations(
-            frame,
-            ri,
-            &layout,
+            RubyEmitCtx {
+                frame,
+                ri,
+                layout: &layout,
+                run,
+                has_visible_glyph,
+            },
             &spec,
             pass,
-            run,
-            has_visible_glyph,
             &mut EmitSink::new(&mut *inst_idx, &mut *cur_slot, &mut *report),
         );
 
@@ -730,18 +741,20 @@ impl Canvas {
     }
 
     /// Ruby 注音阶段：按 cluster 几何取基字范围，在基线上方/竖排右侧排一行小号注音并发射。
-    #[allow(clippy::too_many_arguments)]
     fn emit_ruby_annotations(
         &mut self,
-        frame: &Frame,
-        ri: usize,
-        layout: &TextLayout,
+        ctx: RubyEmitCtx<'_, '_>,
         spec: &RunSpec<'_>,
         pass: TextPass<'_>,
-        run: TextRun,
-        has_visible_glyph: bool,
         sink: &mut EmitSink<'_>,
     ) {
+        let RubyEmitCtx {
+            frame,
+            ri,
+            layout,
+            run,
+            has_visible_glyph,
+        } = ctx;
         let style = pass.style;
         let paint = pass.paint;
         let RunPlacement {

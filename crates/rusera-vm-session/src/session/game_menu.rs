@@ -15,7 +15,7 @@
 //!
 //! 已知边界（不伪装成原版逐字节）：trait 边界只拿到系统 `VariableStore`，exec 扁平全局槽/
 //! RNG/脚本栈的完整游戏态快照由 session `save_api` 的 kernel 级快照链负责；C# 菜单态码与
-//! `SaveLoadHandoff` aux 信号的宿主轮询接线见 `rusera-vm-host/src/w25_l4/save_load_handoff.rs`。
+//! `SaveLoadHandoff` aux 信号的宿主轮询接线见 `rusera-vm-host/src/host_logic/save_load_handoff.rs`。
 
 use std::path::Path;
 

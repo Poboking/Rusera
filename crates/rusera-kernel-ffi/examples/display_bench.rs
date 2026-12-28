@@ -16,7 +16,7 @@ fn main() {
         Cmd, KernelConfig, Reply, ReplyEnvelope, SessionInput, SessionLoad, Step,
     };
     use rusera_vm_exec::{FuncMeta, ProgramBuilder, Site, NO_EXPR, OP_PRINTV, OP_RETURN};
-    use rusera_vm_host::w25_l4::console_sink::LineBufferConsole;
+    use rusera_vm_host::host_logic::console_sink::LineBufferConsole;
 
     let mut sink = LineBufferConsole::new(199, 10_000);
     for i in 0..10_000 {

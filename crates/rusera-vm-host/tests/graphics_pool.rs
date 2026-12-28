@@ -2,7 +2,7 @@
 //! 锚：`core/host/GraphicsBuffer.kt:1956-2016,2308-2920,1380-1407,3016-3094`。
 
 use rusera_vm_host::graphics_buffer::GraphicsPool;
-use rusera_vm_host::w25_l4::{
+use rusera_vm_host::host_logic::{
     default_native_pixel_budget_bytes, default_pixel_budget_bytes, heap_headroom_pixel_budget,
     heap_safety_line_bytes, shared_native_pixel_budget_bytes, shared_pixel_budget_bytes,
     stroke_rect, ByteLimit, GraphicsEvictionController, NativePixelQuota,

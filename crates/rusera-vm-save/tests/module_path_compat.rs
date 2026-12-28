@@ -32,18 +32,6 @@ fn old_wave_module_paths_are_external_aliases_of_semantic_modules() {
         type_name::<rusera_vm_save::w25_l5_save_plan_executor::SavePlanExecutor<'static>>(),
         type_name::<rusera_vm_save::save_plan_executor::SavePlanExecutor<'static>>()
     );
-    assert_eq!(
-        type_name::<rusera_vm_save::w25_l5_save_wiring::SaveWiring>(),
-        type_name::<rusera_vm_save::save_wiring::SaveWiring>()
-    );
-    assert_eq!(
-        type_name::<rusera_vm_save::w26_l5_save_service_pure::EntityRefDeclMap>(),
-        type_name::<rusera_vm_save::save_service_pure::EntityRefDeclMap>()
-    );
-    assert_eq!(
-        type_name::<rusera_vm_save::w28_l5_vars_snapshot::VarsSnapshot>(),
-        type_name::<rusera_vm_save::vars_snapshot::VarsSnapshot>()
-    );
 }
 
 #[test]

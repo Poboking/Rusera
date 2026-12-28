@@ -14,7 +14,7 @@
 use rusera_present::{
     color, ButtonValue, ConsoleButton, ConsoleImage, DisplayState, StyleRun, TextLine,
 };
-use rusera_vm_host::w25_l4::console_model::{
+use rusera_vm_host::host_logic::console_model::{
     ButtonValue as HostButtonValue, ConsoleDisplayLine, ConsoleImageRef, LineAlign, SegmentKind,
 };
 use rusera_vm_host::HostConsole;
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn sink_line_maps_alignment_to_u8() {
-        use rusera_vm_host::w25_l4::console_model::ConsoleSegment;
+        use rusera_vm_host::host_logic::console_model::ConsoleSegment;
         for (align, want) in [
             (LineAlign::Left, 0u8),
             (LineAlign::Center, 1u8),
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn duplicate_rows_project_one_to_one_without_substring_last_row_collapse() {
-        use rusera_vm_host::w25_l4::console_model::ConsoleSegment;
+        use rusera_vm_host::host_logic::console_model::ConsoleSegment;
         let rows = ["继续", "继续"]
             .into_iter()
             .map(|text| {

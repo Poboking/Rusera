@@ -31,7 +31,7 @@ use rusera_vm_exec::{
     CallError, ConsoleChunk as ExecConsoleChunk, ConsoleDelta, ExecConfig, ExecStats, KernelExec,
     PrintKind, ProgramBuilder, StepOutcome, WaitSpec, YieldKind,
 };
-use rusera_vm_host::w25_l4::console_model::ConsoleDisplayLine as CachedDisplayLine;
+use rusera_vm_host::host_logic::console_model::ConsoleDisplayLine as CachedDisplayLine;
 use rusera_vm_input::event::{
     ElementState as VmElementState, InputEvent as VmInputEvent, KeyEvent, MouseButton, TouchPhase,
     WheelUnit,
@@ -111,9 +111,9 @@ pub struct DisplayCache {
     text_box_text: String,
     lines: Vec<CachedDisplayLine>,
     deleted_lines: u64,
-    pending: Option<rusera_vm_host::w25_l4::console_model::ConsoleDisplayLine>,
-    options: Vec<rusera_vm_host::w25_l4::console_model::ConsoleOptionSnapshot>,
-    style: rusera_vm_host::w25_l4::console_sink::ConsoleStyleState,
+    pending: Option<rusera_vm_host::host_logic::console_model::ConsoleDisplayLine>,
+    options: Vec<rusera_vm_host::host_logic::console_model::ConsoleOptionSnapshot>,
+    style: rusera_vm_host::host_logic::console_sink::ConsoleStyleState,
     generation: i64,
     width: i32,
     state: u8,
@@ -1609,7 +1609,7 @@ fn wire_rgb(color: Option<i32>) -> i32 {
     color.map_or(-1, |c| c & 0x00FF_FFFF)
 }
 
-fn wire_style_flags(style: &rusera_vm_host::w25_l4::console_sink::ConsoleStyleState) -> u8 {
+fn wire_style_flags(style: &rusera_vm_host::host_logic::console_sink::ConsoleStyleState) -> u8 {
     let mut flags = 0u8;
     if style.bold {
         flags |= w::display::STYLE_FLAG_BOLD;
@@ -1639,7 +1639,7 @@ fn cached_lines_equal(cached: &[CachedDisplayLine], current: &[CachedDisplayLine
 }
 
 fn session_display(h: &mut RuseraKernel) -> DispatchResult {
-    use rusera_vm_host::w25_l4::console_model::{
+    use rusera_vm_host::host_logic::console_model::{
         ButtonValue, ConsoleDisplayLine, LineAlign, SegmentKind,
     };
     let Some(sess) = h.runtime.session.as_mut() else {
@@ -2983,7 +2983,7 @@ mod shell_ui_wire_color_tests {
 
     #[test]
     fn style_flags_keep_strike_bit2_and_underline_bit3() {
-        let style = rusera_vm_host::w25_l4::console_sink::ConsoleStyleState {
+        let style = rusera_vm_host::host_logic::console_sink::ConsoleStyleState {
             bold: true,
             italic: false,
             strike: true,

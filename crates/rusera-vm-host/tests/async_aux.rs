@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rusera_vm_host::w25_l4::{
+use rusera_vm_host::host_logic::{
     async_dispatcher, AsyncCancelRegistry, AsyncDispatcher, AsyncEvent, CancellationToken,
     GameAsyncWiring, NeverCancelled, NoopAsyncDispatcher, RuntimeAux, SaveLoadHandoff,
     SessionCancellationToken, VmApplyContext, VmCommand, VmMailbox,
@@ -129,6 +129,6 @@ fn vm_mailbox_fifo_bounded_and_wiring_generation_bound() {
 
 // 测试用事件 sink（避免在断言里构造 EventQueue 生命周期）。
 struct EventQueueSink;
-impl rusera_vm_host::w25_l4::AsyncEventSink for EventQueueSink {
+impl rusera_vm_host::host_logic::AsyncEventSink for EventQueueSink {
     fn emit(&mut self, _event: AsyncEvent) {}
 }

@@ -100,30 +100,6 @@ pub use glyph_mask::{
 };
 pub use crate::host_logic::image_decoder_host::{DecodedImage, ImageDecoderHost};
 
-// 旧波次命名兼容壳：仅转发到语义模块，禁止新代码继续按波次路径引用。
-#[doc(hidden)]
-pub mod w25_l4 { pub use crate::host_logic::*; }
-#[doc(hidden)]
-pub mod w26_l4_console_c3 { pub use crate::console_generation::*; }
-#[doc(hidden)]
-pub mod w26_l4_mouse_state { pub use crate::mouse_state::*; }
-#[doc(hidden)]
-pub mod w26_l4_resource_contents { pub use crate::resource_contents::*; }
-#[doc(hidden)]
-pub mod w26_l4_reuse_line { pub use crate::reuse_line::*; }
-#[doc(hidden)]
-pub mod w27_l2_display { pub use crate::display_commands::*; }
-#[doc(hidden)]
-pub mod w28_l1_async_wait { pub use crate::async_wait::*; }
-#[doc(hidden)]
-pub mod w28_l1_chara_display { pub use crate::chara_display::*; }
-#[doc(hidden)]
-pub mod w28_l1_glyph_mask { pub use crate::glyph_mask::*; }
-#[doc(hidden)]
-pub mod w28_l1_image_formats { pub use crate::image_formats::*; }
-#[doc(hidden)]
-pub mod w28_l1_png_payload { pub use crate::png_payload::*; }
-
 #[cfg(test)]
 mod tests;
 

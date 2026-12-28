@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::compose::{ComposedFrame, DirtyLine};
+use crate::compose::ComposedFrame;
 
 /// 后端回读的 RGBA8 图像（行主序、未预乘 alpha）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,18 +139,12 @@ impl PresentEvent {
 #[derive(Clone, Debug, Default)]
 pub struct GenerationTracker {
     presented: Option<u64>,
-    dirty: Vec<DirtyLine>,
     force: bool,
 }
 
 impl GenerationTracker {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// 最近一次 [`Self::plan`] 接受呈现时的行级脏矩形（调试/对拍用）。
-    pub fn dirty(&self) -> &[DirtyLine] {
-        &self.dirty
     }
 
     pub fn presented_generation(&self) -> Option<u64> {
@@ -180,7 +174,6 @@ impl GenerationTracker {
             };
         }
         self.presented = Some(frame.generation);
-        self.dirty = frame.dirty.clone();
         PresentEvent::Present {
             generation: frame.generation,
             dirty: frame.dirty.len() as u32,

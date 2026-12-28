@@ -5,7 +5,7 @@
 //! 空段补空格（见 [`DisplayModel::feed_text`]）。
 
 use rusera_vm_exec::{ConsoleDelta, PrintKind};
-use rusera_vm_host::w25_l4::button_string::split_button;
+use rusera_vm_host::host_logic::button_string::split_button;
 use rusera_vm_session::Session;
 use rusera_vm_text::width::display_code_point;
 

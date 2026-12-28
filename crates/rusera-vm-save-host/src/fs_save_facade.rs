@@ -17,8 +17,7 @@
 //!   不覆盖 `File.Move` 语义）。
 //! - **崩溃恢复**：`recover_slot` 用 [`NioSaveTransactionIo`] + [`SaveTransaction::recover_and_execute`]
 //!   跑 recover → [`crate::recovery::plan`] → [`crate::save_plan_executor::SavePlanExecutor`]。
-//! - **侧车（`.rt2` 跨设备分片）**：真实存储端口 [`crate::save_wiring::SidecarStoragePort`] /
-//!   [`crate::save_wiring::GlobalSidecarStoragePort`] 由 app/desktop 宿主实现并经
+//! - **侧车（`.rt2` 跨设备分片）**：真实存储端口由 app/desktop 宿主实现并经
 //!   `AuxSlotMap` 装配（禁改 host/desktop）；save crate 只提供配对事务、绑定校验与
 //!   [`crate::sidecar`] 纯编解码。门面**不**在 crate 内伪造侧车 FS 实现。
 //!

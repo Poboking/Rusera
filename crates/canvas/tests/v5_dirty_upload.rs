@@ -109,8 +109,8 @@ fn v5_full(id: u64, pixels: &[u8]) -> Vec<u8> {
 }
 
 /// 构造一帧只带一条 v5 DIRTY 补丁的字节。
-#[allow(clippy::too_many_arguments)]
-fn v5_dirty_frame(
+/// 帧补丁几何参数（归组避免测试辅助函数参数过多）。
+struct DirtyPatchSpec {
     id: u64,
     tex_w: u16,
     tex_h: u16,
@@ -118,8 +118,10 @@ fn v5_dirty_frame(
     y: u16,
     w: u16,
     h: u16,
-    pixels: &[u8],
-) -> Vec<u8> {
+}
+
+fn v5_dirty_frame(spec: DirtyPatchSpec, pixels: &[u8]) -> Vec<u8> {
+    let DirtyPatchSpec { id, tex_w, tex_h, x, y, w, h } = spec;
     let mut b = FrameBuilder::new_v5(W, H);
     b.background(BG);
     b.upload_dirty_rgba8(id, tex_w, tex_h, x, y, w, h, pixels);
@@ -183,7 +185,7 @@ fn dirty_patch_subregion_exact_pixels_and_accounting() {
 
     // 3×2 非均匀像素写到 (4,5)。
     let patch = pattern_pixels(3, 2, 7);
-    let bytes = v5_dirty_frame(id, W as u16, H as u16, 4, 5, 3, 2, &patch);
+    let bytes = v5_dirty_frame(DirtyPatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 4, y: 5, w: 3, h: 2 }, &patch);
     assert!(Frame::decode(&bytes).is_ok(), "合法 v5 脏帧必须可解码");
     let s2 = render(&mut c, &bytes);
     assert_eq!(s2.image_patches, 1, "一条 DIRTY 补丁计一次");
@@ -356,7 +358,7 @@ fn v4_full_upload_and_v5_non_dirty_upload_do_not_patch() {
 #[test]
 fn dirty_non_rgba8_or_bad_format_upload_is_rejected_by_validate() {
     let id = 0x5EED_D004u64;
-    let valid = v5_dirty_frame(id, W as u16, H as u16, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let valid = v5_dirty_frame(DirtyPatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     assert!(Frame::decode(&valid).is_ok(), "基线帧应合法");
 
     // 格式字节是每张上传元数据 +12；flags 在 +13。
@@ -400,7 +402,7 @@ fn dirty_non_rgba8_or_bad_format_upload_is_rejected_by_validate() {
 #[test]
 fn dirty_rect_out_of_range_is_rejected() {
     let id = 0x5EED_D005u64;
-    let valid = v5_dirty_frame(id, W as u16, H as u16, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let valid = v5_dirty_frame(DirtyPatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     let start = dirty_section_start(&valid);
     // DirtyRect 16 B：upload_index u32@0, x u16@4, y u16@6, w u16@8, h u16@10,
     // flags u16@12, pad u16@14。
@@ -440,16 +442,7 @@ fn dirty_rect_out_of_range_is_rejected() {
     );
 
     // d) 贴边（x+w == W 且 y+h == H）合法，且真正能提交到 canvas。
-    let boundary = v5_dirty_frame(
-        id,
-        W as u16,
-        H as u16,
-        12,
-        12,
-        4,
-        4,
-        &pattern_pixels(4, 4, 1),
-    );
+    let boundary = v5_dirty_frame(DirtyPatchSpec { id: id, tex_w: W as u16, tex_h: H as u16, x: 12, y: 12, w: 4, h: 4 }, &pattern_pixels(4, 4, 1),);
     assert!(Frame::decode(&boundary).is_ok(), "贴边脏矩形必须合法");
     if let Some(mut c) = headless(FormatPolicy::Force(TexFormat::Rgba8)) {
         render(&mut c, &v5_full(id, &solid(W, H, RED)));
@@ -525,7 +518,7 @@ fn dirty_rect_duplicate_unpaired_mismatch_and_reserved_fields_are_rejected() {
     }
 
     // d) 保留字段：rect.pad 非 0 / rect.flags 未定义位 均拒绝，canvas 永远看不到这些帧。
-    let valid = v5_dirty_frame(id_a, W as u16, H as u16, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let valid = v5_dirty_frame(DirtyPatchSpec { id: id_a, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     let start = dirty_section_start(&valid);
     let mut bytes = valid.clone();
     put_u16_le(&mut bytes, start + 14, 1);
@@ -563,16 +556,7 @@ fn dirty_patch_missing_target_and_dimension_mismatch_are_misses() {
     let ghost = 0x5EED_DEADu64;
 
     // a) 目标纹理从未上传 ⇒ 运行期 Miss，回执 missing_texture_ids，不得新建条目。
-    let bytes = v5_dirty_frame(
-        ghost,
-        W as u16,
-        H as u16,
-        0,
-        0,
-        4,
-        4,
-        &solid(4, 4, GREEN),
-    );
+    let bytes = v5_dirty_frame(DirtyPatchSpec { id: ghost, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN),);
     let s = render(&mut c, &bytes);
     assert_eq!(s.image_patches, 0);
     assert_eq!(s.image_patch_misses, 1);
@@ -587,7 +571,7 @@ fn dirty_patch_missing_target_and_dimension_mismatch_are_misses() {
     let id = 0x5EED_D008u64;
     let s0 = render(&mut c, &v5_full(id, &solid(W, H, RED)));
     let before = c.read_pixels();
-    let patch = v5_dirty_frame(id, 8, 8, 0, 0, 4, 4, &solid(4, 4, GREEN));
+    let patch = v5_dirty_frame(DirtyPatchSpec { id: id, tex_w: 8, tex_h: 8, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN));
     assert!(
         Frame::decode(&patch).is_ok(),
         "协议层只看上传元数据，几何在 8×8 内应合法"
@@ -643,16 +627,7 @@ fn dirty_patch_non_rgba8_resident_storage_is_miss() {
     let gen0 = c.images().generation_of(handle);
 
     // 全尺寸匹配，但驻留存储不是 Rgba8 ⇒ 运行期 Miss，绝不能对压缩纹理 write_texture。
-    let bytes = v5_dirty_frame(
-        handle,
-        W as u16,
-        H as u16,
-        0,
-        0,
-        4,
-        4,
-        &solid(4, 4, GREEN),
-    );
+    let bytes = v5_dirty_frame(DirtyPatchSpec { id: handle, tex_w: W as u16, tex_h: H as u16, x: 0, y: 0, w: 4, h: 4 }, &solid(4, 4, GREEN),);
     let s = render(&mut c, &bytes);
     assert_eq!(s.image_patches, 0);
     assert_eq!(s.image_patch_misses, 1);

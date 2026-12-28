@@ -251,7 +251,7 @@ fn setbgmvolume_records_host_volume() {
 }
 
 #[test]
-fn wrapper_delegates_w25_l4_audio_kinds() {
+fn wrapper_delegates_host_logic_audio_kinds() {
     // 包装器不得截获 11/12/13：PLAYBGM(kind13) 仍走 W25-L4 音频路径。
     let img = build_main(|b| {
         let bgm = b.str_const("bgm/title.ogg");

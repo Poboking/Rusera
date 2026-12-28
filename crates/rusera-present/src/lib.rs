@@ -46,7 +46,7 @@ pub use chara_panel::{
     palam_bar_text, render_chara_panel, CharaBar, CharaPanelData, CharaPanelFamily, CharaPanelRow,
 };
 pub use compose::{
-    fnv1a64, is_halfwidth, resolve_line_spans, unit_prefix_widths, ComposedFrame, Composer,
+    fnv1a64, is_halfwidth, resolve_line_spans, unit_prefix_widths, ComposedFrame,
     ComposerConfig, ConsoleFrameComposer, DirtyKind, DirtyLine, DirtyRegion, GfxBlobSource,
     LineLayout, ResolvedSpan,
 };

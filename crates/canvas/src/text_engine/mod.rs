@@ -869,7 +869,6 @@ impl TextEngine {
 
     /// 横排字形落位：生成/复用光栅、填字形坐标、cluster 跨度、JUSTIFY 与逐行装饰线。
     /// 格位 advances 走 O(1) 前缀和差分；自然排版不分配字节偏移/前缀表。
-    #[allow(clippy::too_many_arguments)]
     fn layout_horizontal(
         &mut self,
         buffer: &cosmic_text::Buffer,

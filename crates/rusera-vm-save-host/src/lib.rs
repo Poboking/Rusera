@@ -45,19 +45,6 @@ pub mod save_plan_executor;
 pub mod save_transaction;
 pub mod nio_save_transaction_io;
 pub mod save_codec;
-pub mod save_wiring;
-// SaveService 纯裁决段（分片合并 / entity-ref 声明抓取合并与恢复对账）。
-pub mod save_service_pure;
-// SaveService 完整编排状态机（实体图/虚拟 NO/注册表/变量槽 commit 顺序）。
-pub mod save_service;
-// SaveCapture 未认领切片透传规划 + 角色块切片计划 + EM 名过滤（bridge 未覆盖段）。
-pub mod save_capture;
-// VARS 快照节字节装配（diag VarsFace.bytes 的 save 侧纯供应）。
-pub mod vars_snapshot;
-pub use vars_snapshot::{
-    assemble_vars_snapshot, assemble_vars_snapshot_from_save, vars_compressed, vars_encoding,
-    VarsSnapshot, VarsFaceParts,
-};
 // ---- 旧波次模块路径兼容别名（新代码用语义名；保留到外部调用点迁移完毕）----
 #[doc(hidden)]
 pub use nio_save_transaction_io as w25_l5_nio_save_transaction_io;
@@ -71,12 +58,6 @@ pub use save_plan_executor as w25_l5_save_plan_executor;
 pub use save_transaction as w25_l5_save_transaction;
 #[doc(hidden)]
 pub use save_transaction_io as w25_l5_save_transaction_io;
-#[doc(hidden)]
-pub use save_wiring as w25_l5_save_wiring;
-#[doc(hidden)]
-pub use save_service_pure as w26_l5_save_service_pure;
-#[doc(hidden)]
-pub use vars_snapshot as w28_l5_vars_snapshot;
 
 pub use save_transaction_io::{
     MemorySaveTransactionIo, SaveIoErrorKind, SaveTransactionIo, SaveTransactionIoError, AVAILABLE_UNKNOWN,
@@ -89,25 +70,6 @@ pub use save_transaction::{
 };
 pub use nio_save_transaction_io::NioSaveTransactionIo;
 pub use save_codec::SaveCodec;
-pub use save_wiring::{
-    GlobalSidecarSaveWiring, GlobalSidecarStoragePort, SaveWiring, SidecarChunkGroups,
-    SidecarRestoreResult, SidecarSaveWiring, SidecarStoragePort, CrossDeviceSidecarStoragePort,
-    WiringInstallError,
-};
-pub use save_service_pure::{
-    declarations_for_save, merge_chunks, reconcile_active_declarations, EntityRefDeclMap,
-};
-// SaveService 完整编排 + SaveCapture 未认领切片规划公共面。
-pub use save_service::{
-    EntityRefVariableChange, EntityRefVariableGateway, GlobalRestoreOutcome,
-    GlobalRestorePreparation, GlobalRestoreReady, ModCsvInjectionPlan, RestoreOutcome,
-    SaveService, SlotRestorePreparation, SlotRestoreReady,
-};
-pub use save_capture::{
-    build_chara_plan, em_declared_name_set, filter_unclaimed_em, passthrough_error,
-    select_em, select_top_level, CharaSliceDropDiagnostic, CharaSlicePhase, CharaSlicePlan,
-    PassthroughSelection, UnclaimedCharaSlice, UnclaimedRawSlice, UnclaimedSliceSource,
-};
 
 // ===== W20 新模块声明预留段（只在本 lane 标记行下方追加本 lane 的 `mod w20_lN...;`） =====
 // [W20-L1]
@@ -178,28 +140,12 @@ mod module_path_tests {
             type_name::<crate::w25_l5_nio_save_transaction_io::NioSaveTransactionIo>()
         );
         assert_eq!(
-            type_name::<crate::vars_snapshot::VarsSnapshot>(),
-            type_name::<crate::w28_l5_vars_snapshot::VarsSnapshot>()
-        );
-        assert_eq!(
-            type_name::<crate::save_service_pure::EntityRefDeclMap>(),
-            type_name::<crate::w26_l5_save_service_pure::EntityRefDeclMap>()
-        );
-        assert_eq!(
             type_name::<crate::save_plan_executor::SavePlanExecutor<'static>>(),
             type_name::<crate::w25_l5_save_plan_executor::SavePlanExecutor<'static>>()
         );
         assert_eq!(
             type_name::<crate::save_transaction_io::SaveTransactionIoError>(),
             type_name::<crate::w25_l5_save_transaction_io::SaveTransactionIoError>()
-        );
-        assert_eq!(
-            type_name::<crate::save_wiring::SaveWiring>(),
-            type_name::<crate::w25_l5_save_wiring::SaveWiring>()
-        );
-        assert_eq!(
-            type_name::<crate::save_wiring::WiringInstallError>(),
-            type_name::<crate::w25_l5_save_wiring::WiringInstallError>()
         );
     }
 }

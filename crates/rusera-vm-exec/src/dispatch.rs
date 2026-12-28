@@ -1386,7 +1386,7 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
             }
             let visible = match e.host_mut() {
                 Some(host) => host.console_mut().project_html_line(&html).visible,
-                None => rusera_vm_host::w25_l4::console_text::html_visible_text(&html),
+                None => rusera_vm_host::host_logic::console_text::html_visible_text(&html),
             };
             if !visible.is_empty() {
                 e.emit_text(ErbStr::from_str(&visible), false)?;
@@ -1409,7 +1409,7 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
             host.console_mut().begin_html_print();
             host.console_mut().project_html_line(&html);
         }
-        let visible = rusera_vm_host::w25_l4::console_text::html_visible_text(&html);
+        let visible = rusera_vm_host::host_logic::console_text::html_visible_text(&html);
         e.emit_text(ErbStr::from_str(&visible), false)?;
     } else {
         // option==0（`LineBufferConsoleSink.kt:2863-2887`）：先 flush 尚未闭合的 pending
@@ -1433,7 +1433,7 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
                 let raw_str = html_text_from_units(&raw);
                 let visible = match e.host_mut() {
                     Some(host) => host.console_mut().project_html_line(&raw_str).visible,
-                    None => rusera_vm_host::w25_l4::console_text::html_visible_text(&raw_str),
+                    None => rusera_vm_host::host_logic::console_text::html_visible_text(&raw_str),
                 };
                 if visible.is_empty() {
                     e.emit_bare_newline()?;

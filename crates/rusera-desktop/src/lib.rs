@@ -8,7 +8,7 @@
 //!   ├─ session::NativeSession       生产会话：VM 会话（rusera-vm-session::Session）
 //!   │                             + DisplayState（rusera-present 累积器）
 //!   │                             + InputQueue（rusera-vm-input 归一输入）
-//!   ├─ rusera_present::Composer     DisplaySnapshot → FrameIR v5 字节 + 屏幕脏行
+//!   ├─ rusera_present::ConsoleFrameComposer DisplaySnapshot → FrameIR v5 字节 + 屏幕脏行
 //!   ├─ presenter::WgpuPresenter    FrameIR 字节 → canvas::Canvas（wgpu 管线）
 //!   └─ window / pipeline           窗口事件、抓帧、多回合输入泵；CLI 见 cli / bin
 //! ```

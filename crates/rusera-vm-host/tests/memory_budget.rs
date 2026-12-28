@@ -2,7 +2,7 @@
 //! MemoryGovernor 三源 + MemorySnapshotLog 滚动账。移植自 core/host/{MemoryBudget,MemoryGovernor,
 //! MemorySnapshot,DecodeGate}.kt。精炼 3 例，不做全量门闸。
 
-use rusera_vm_host::w25_l4::{
+use rusera_vm_host::host_logic::{
     ByteLimit, Caps, HeapLimit, ImageLoadFailure, MemoryBudget, MemoryGovernor, MemoryLedger,
     MemorySnapshot, MemorySnapshotLog, Pressure, Reading,
 };
@@ -117,7 +117,7 @@ fn ledger_gate_governor_protocol() {
     ledger.release(g);
 
     // acquire/settle 的票据协议已收敛为 cfg(test) 单元段，断言迁至
-    // src/w25_l4/decode_gate.rs::tests；集成侧继续验证生产 MemoryLedger 账实。
+    // src/host_logic/decode_gate.rs::tests；集成侧继续验证生产 MemoryLedger 账实。
 
     // Governor：shed 钩子、三源观测、语句块 cap 回落、降级拒单诊断。
     let mut gov = MemoryGovernor::new();
@@ -293,7 +293,7 @@ fn heap_limit_unknown_zero_boundary_and_saturation_are_distinct() {
 
 #[test]
 fn heap_reserve_and_governor_typed_limits_keep_legacy_adapters() {
-    use rusera_vm_host::w25_l4::{admit, reserve_bytes, spendable_bytes};
+    use rusera_vm_host::host_logic::{admit, reserve_bytes, spendable_bytes};
     assert_eq!(reserve_bytes(HeapLimit::Unknown), 24 * MIB as u64);
     assert_eq!(reserve_bytes(HeapLimit::Known(0)), 24 * MIB as u64);
     assert_eq!(reserve_bytes(HeapLimit::Known((1024 * MIB) as u64)), 64 * MIB as u64);

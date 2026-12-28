@@ -1,19 +1,19 @@
 //! W25-L4 批次 C：LineBufferConsoleSink 基础层 smoke（HTML 抽取 / 行布局 / headless 状态机）。
 //! 锚：`core/host/LineBufferConsoleSink.kt:1550-1944,5301-5357,654-975,4385-4500`。
 
-use rusera_vm_host::w25_l4::console_layout::{
+use rusera_vm_host::host_logic::console_layout::{
     bar_string, display_cells_str, line_width, pad_c, segments_of, trim_to_max_lines,
 };
-use rusera_vm_host::w25_l4::console_model::{
+use rusera_vm_host::host_logic::console_model::{
     ButtonValue, ConsoleDisplayLine, ConsoleOptionSnapshot, ConsoleSegment, ConsoleWaitRequest,
     LineAlign, WaitKind,
 };
-use rusera_vm_host::w25_l4::console_sink::LineBufferConsole;
-use rusera_vm_host::w25_l4::console_text::{
+use rusera_vm_host::host_logic::console_sink::LineBufferConsole;
+use rusera_vm_host::host_logic::console_text::{
     cleared_ranges, color_rgb_of, extract_html_options, html_attribute, html_display_text,
     html_unescape_entities, html_visible_text, ClearButtonScan,
 };
-use rusera_vm_host::w25_l4::html_print::project_html_line;
+use rusera_vm_host::host_logic::html_print::project_html_line;
 
 #[test]
 fn html_text_entities_attributes_colors_and_button_extraction() {
@@ -150,7 +150,7 @@ fn sink_print_button_wait_frame_resize_trim_style() {
             generation: 1,
             group_id: 0,
             color_rgb: None,
-            origin: rusera_vm_host::w25_l4::OptionOrigin::Explicit,
+            origin: rusera_vm_host::host_logic::OptionOrigin::Explicit,
             line_serial: 3,
         }],
     };

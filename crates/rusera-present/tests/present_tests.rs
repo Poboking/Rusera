@@ -302,7 +302,6 @@ fn display_source_composer_and_presenter_traits_decouple_ends() {
         !tracker.plan(&frame).is_present(),
         "same generation is skipped"
     );
-    assert_eq!(tracker.dirty().len(), 1);
     assert_eq!(tracker.presented_generation(), Some(3));
     let next = composer.compose(&snapshot_with(&["hello", "world"], 4));
     let event = tracker.plan(&next);
@@ -311,7 +310,6 @@ fn display_source_composer_and_presenter_traits_decouple_ends() {
         "new generation with visible changes presents"
     );
     assert_eq!(tracker.presented_generation(), Some(4));
-    assert!(!tracker.dirty().is_empty());
 }
 
 #[test]
