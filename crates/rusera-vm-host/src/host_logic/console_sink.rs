@@ -494,6 +494,13 @@ impl LineBufferConsole {
             .pending
             .get_or_insert_with(|| ConsoleDisplayLine::default());
         let start = line_width(line);
+        // 精确文本区间：label 段紧接在现有段之后追加，其 UTF-16 区间 = 现有可见文本长度起、标号长度止。
+        let text_start: i32 = line
+            .segments
+            .iter()
+            .map(|s| s.text.encode_utf16().count())
+            .sum::<usize>() as i32;
+        let text_end: i32 = text_start + label.encode_utf16().count() as i32;
         line.segments.push(seg);
         let end = line_width(line);
         self.button_generation += 1;
@@ -506,6 +513,8 @@ impl LineBufferConsole {
             generation: self.button_generation,
             group_id: -1,
             color_rgb: self.style.fore,
+            text_start,
+            text_end,
         });
     }
 
@@ -532,6 +541,8 @@ impl LineBufferConsole {
             generation: self.button_generation,
             group_id: opt.group_id,
             color_rgb: opt.color_rgb,
+            text_start: -1,
+            text_end: -1,
         });
     }
 

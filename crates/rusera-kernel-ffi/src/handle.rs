@@ -1638,10 +1638,99 @@ fn cached_lines_equal(cached: &[CachedDisplayLine], current: &[CachedDisplayLine
     cached == current
 }
 
-fn session_display(h: &mut RuseraKernel) -> DispatchResult {
-    use rusera_vm_host::host_logic::console_model::{
-        ButtonValue, ConsoleDisplayLine, LineAlign, SegmentKind,
+/// `ConsoleDisplayLine` → wire 显示行（`SESSION_DISPLAY` 回复的行块，含按钮 `text_start/text_end` 透传）。
+fn display_line_to_wire(
+    l: &rusera_vm_host::host_logic::console_model::ConsoleDisplayLine,
+) -> w::DisplayLineWire {
+    use rusera_vm_host::host_logic::console_model::{ButtonValue, LineAlign, SegmentKind};
+    let alignment = match l.alignment {
+        LineAlign::Left => 0,
+        LineAlign::Center => 1,
+        LineAlign::Right => 2,
     };
+    let flags = (l.is_line_end as u16)
+        | ((l.is_logical_line as u16) << 1)
+        | ((l.is_temporary as u16) << 2)
+        | ((l.no_break as u16) << 3);
+    let segments = l
+        .segments
+        .iter()
+        .map(|s| w::DisplaySegmentWire {
+            text: utf16_text(&s.text),
+            fore_color: wire_rgb_value(s.fore_color),
+            style_mask: s.style_mask,
+            font_name: utf16_text(&s.font_name),
+            kind: match s.kind {
+                SegmentKind::Text => 0,
+                SegmentKind::Button => 1,
+                SegmentKind::Plain => 2,
+                SegmentKind::Html => 3,
+                SegmentKind::Error => 4,
+            },
+            html_option: s.html_option as u8,
+        })
+        .collect();
+    let buttons = l
+        .buttons
+        .iter()
+        .map(|b| {
+            let (value_kind, int_value, str_value) = match &b.value {
+                ButtonValue::Int(v) => (0, *v, Vec::new()),
+                ButtonValue::Str(s) => (1, 0, utf16_text(s)),
+            };
+            w::DisplayButtonWire {
+                start_col: b.start_col,
+                end_col: b.end_col,
+                value_kind,
+                int_value,
+                str_value,
+                label: utf16_text(&b.label),
+                generation: b.generation,
+                group_id: b.group_id,
+                color_rgb: wire_rgb(b.color_rgb),
+                text_start: b.text_start,
+                text_end: b.text_end,
+            }
+        })
+        .collect();
+    let images = l
+        .images
+        .iter()
+        .map(|im| {
+            let mut px = 0u8;
+            if im.w_is_px {
+                px |= 1;
+            }
+            if im.h_is_px {
+                px |= 2;
+            }
+            if im.y_is_px {
+                px |= 4;
+            }
+            w::DisplayImageWire {
+                src: utf16_text(&im.src),
+                flags: px,
+                x: im.x,
+                y: im.y,
+                w: im.w,
+                h: im.h,
+                alt: utf16_text(&im.alt),
+            }
+        })
+        .collect();
+    w::DisplayLineWire {
+        flags,
+        alignment,
+        back_color: wire_rgb(l.back_color),
+        serial: l.serial,
+        segments,
+        buttons,
+        images,
+    }
+}
+
+fn session_display(h: &mut RuseraKernel) -> DispatchResult {
+    use rusera_vm_host::host_logic::console_model::{ButtonValue, LineAlign};
     let Some(sess) = h.runtime.session.as_mut() else {
         return DispatchResult::fail(STATUS_NOT_OPEN);
     };
@@ -1649,91 +1738,6 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
     let text_box_str = sess.text_box_text();
     let sink = sess.host().console().line_sink();
     let style = sink.style();
-
-    fn to_line(l: &ConsoleDisplayLine) -> w::DisplayLineWire {
-        let alignment = match l.alignment {
-            LineAlign::Left => 0,
-            LineAlign::Center => 1,
-            LineAlign::Right => 2,
-        };
-        let flags = (l.is_line_end as u16)
-            | ((l.is_logical_line as u16) << 1)
-            | ((l.is_temporary as u16) << 2)
-            | ((l.no_break as u16) << 3);
-        let segments = l
-            .segments
-            .iter()
-            .map(|s| w::DisplaySegmentWire {
-                text: utf16_text(&s.text),
-                fore_color: wire_rgb_value(s.fore_color),
-                style_mask: s.style_mask,
-                font_name: utf16_text(&s.font_name),
-                kind: match s.kind {
-                    SegmentKind::Text => 0,
-                    SegmentKind::Button => 1,
-                    SegmentKind::Plain => 2,
-                    SegmentKind::Html => 3,
-                    SegmentKind::Error => 4,
-                },
-                html_option: s.html_option as u8,
-            })
-            .collect();
-        let buttons = l
-            .buttons
-            .iter()
-            .map(|b| {
-                let (value_kind, int_value, str_value) = match &b.value {
-                    ButtonValue::Int(v) => (0, *v, Vec::new()),
-                    ButtonValue::Str(s) => (1, 0, utf16_text(s)),
-                };
-                w::DisplayButtonWire {
-                    start_col: b.start_col,
-                    end_col: b.end_col,
-                    value_kind,
-                    int_value,
-                    str_value,
-                    label: utf16_text(&b.label),
-                    generation: b.generation,
-                    group_id: b.group_id,
-                    color_rgb: wire_rgb(b.color_rgb),
-                }
-            })
-            .collect();
-        let images = l
-            .images
-            .iter()
-            .map(|im| {
-                let mut px = 0u8;
-                if im.w_is_px {
-                    px |= 1;
-                }
-                if im.h_is_px {
-                    px |= 2;
-                }
-                if im.y_is_px {
-                    px |= 4;
-                }
-                w::DisplayImageWire {
-                    src: utf16_text(&im.src),
-                    flags: px,
-                    x: im.x,
-                    y: im.y,
-                    w: im.w,
-                    h: im.h,
-                    alt: utf16_text(&im.alt),
-                }
-            })
-            .collect();
-        w::DisplayLineWire {
-            flags,
-            alignment,
-            back_color: wire_rgb(l.back_color),
-            serial: l.serial,
-            segments,
-            buttons,
-            images,
-        }
-    }
 
     // 帧门开（Normal / 输入等待直通）：发当前活表 + 在途续行；帧门关（REDRAW 0 冻结段）：
     // 只发帧门已发布快照 published（与 Kotlin publishedLines 快照口径一致），绝不外发
@@ -1849,9 +1853,9 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
     }
 
     // 未命中：借用切片构建 wire 行（不调用 sink.lines() 深克隆整表）。
-    let mut lines: Vec<w::DisplayLineWire> = lines_src.iter().map(to_line).collect();
+    let mut lines: Vec<w::DisplayLineWire> = lines_src.iter().map(display_line_to_wire).collect();
     if let Some(p) = pending_src {
-        lines.push(to_line(p));
+        lines.push(display_line_to_wire(p));
     }
     let options: Vec<w::DisplayOptionWire> = options_src
         .iter()
@@ -3546,6 +3550,68 @@ mod memory_host_injection_tests {
         assert!(
             !payload.is_empty(),
             "slot payload must be written through injected port"
+        );
+    }
+}
+
+#[cfg(test)]
+mod display_text_span_wire_tests {
+    use super::*;
+    use rusera_vm_host::host_logic::console_model::{ButtonValue as HostButtonValue, HtmlOption};
+    use rusera_vm_host::host_logic::console_sink::LineBufferConsole;
+
+    /// RA2-E：`print_button` 的精确 UTF-16 文本区间（重复 label 也直指自己的那段）随 wire 往返；
+    /// HTML 抽取器按钮无精确文本位 → `text_start/text_end = -1`，`start_col/end_col` 原样保留。
+    #[test]
+    fn print_button_exact_span_roundtrips_through_wire_and_html_button_stays_unknown() {
+        let mut c = LineBufferConsole::new(80, 100);
+        c.print("继续 / 请选择 ");
+        c.print_button("继续", HostButtonValue::Int(1));
+        c.push_html_option(&HtmlOption {
+            value: HostButtonValue::Int(2),
+            label: "继续".to_string(),
+            generation: 0,
+            start_col: 10,
+            end_col: 12,
+            group_id: 0,
+            color_rgb: None,
+        });
+        c.new_line();
+        let lines = c.lines();
+        let line = lines.last().unwrap();
+        let units: Vec<u16> = line.text_of().encode_utf16().collect();
+        assert_eq!(line.buttons.len(), 2);
+        let explicit = line.buttons[0].clone();
+        assert_eq!((explicit.text_start, explicit.text_end), (9, 11));
+        assert_eq!(
+            String::from_utf16(&units[explicit.text_start as usize..explicit.text_end as usize]).unwrap(),
+            "继续"
+        );
+        // 精确指向第二次出现的「继续」，不是 indexOf 会命中的第一次。
+        assert_eq!(String::from_utf16(&units[..explicit.text_start as usize]).unwrap(), "继续 / 请选择 ");
+        let html = &line.buttons[1];
+        assert_eq!((html.text_start, html.text_end), (-1, -1));
+        assert_eq!((html.start_col, html.end_col), (10, 12));
+
+        let reply = w::SessionDisplayReply {
+            lines: vec![display_line_to_wire(line)],
+            ..Default::default()
+        };
+        let bytes = reply.encode().unwrap();
+        let back = w::SessionDisplayReply::decode(&bytes).unwrap();
+        let b0 = &back.lines[0].buttons[0];
+        assert_eq!((b0.text_start, b0.text_end), (explicit.text_start, explicit.text_end));
+        let b1 = &back.lines[0].buttons[1];
+        assert_eq!((b1.text_start, b1.text_end), (-1, -1));
+        assert_eq!((b1.start_col, b1.end_col), (10, 12));
+        let back_units: Vec<u16> = back.lines[0]
+            .segments
+            .iter()
+            .flat_map(|seg| seg.text.iter().copied())
+            .collect();
+        assert_eq!(
+            String::from_utf16(&back_units[b0.text_start as usize..b0.text_end as usize]).unwrap(),
+            "继续"
         );
     }
 }

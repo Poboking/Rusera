@@ -98,6 +98,11 @@ pub struct ConsoleButton {
     /// 源按钮编号（折行后跨行按钮同号；-1=身份未知）。
     pub group_id: i32,
     pub color_rgb: Option<i32>,
+    /// 按钮可见文本在本行可见文本（按序拼接 `segments[].text`）中的起始 UTF-16 下标（含）。
+    /// `-1` = 未知（HTML 抽取器近似按钮；消费端回退旧定位）。
+    pub text_start: i32,
+    /// 按钮可见文本结束 UTF-16 下标（不含）；`-1` = 未知。半开 `[text_start, text_end)`。
+    pub text_end: i32,
 }
 
 /// 一行 HTML 内联的 `<img>` 记录（C# `ConsoleImagePart.cs:37-93`；Kotlin

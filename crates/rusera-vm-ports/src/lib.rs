@@ -12,6 +12,8 @@
 //! `tests/wire_alignment.rs`、`tests/ir_window_bridge.rs` 经 dev-dependency 钉住）。
 #![forbid(unsafe_code)]
 
+/// RA2-B：跨语言 aux 槽名唯一真相（导出 TSV 给 Kotlin `AuxSlotContractTest` 对账）。
+pub mod aux_slots;
 pub mod host_state;
 pub use host_state::{
     DebugContext, FontMeasurePort, HostQueryPort, LastLoadInfo, TextMeasureRequest,

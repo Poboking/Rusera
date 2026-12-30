@@ -1,0 +1,6 @@
+AUDIO_CHANNEL_SLOT	audio.channels
+CBG_SLOT	cbg
+ENTITY_RUNTIME_SLOT	entity.runtime
+GRAPHICS_SLOT	gfx
+IMAGE_LOAD_TRACE_SLOT	gfx-load-trace
+SPRITE_SLOT	sprite

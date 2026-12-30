@@ -122,6 +122,12 @@ pub fn trim_to_max_lines(lines: &mut Vec<ConsoleDisplayLine>, max_lines: usize) 
 /// 原版还合并 journal/serial 元数据，headless 无日志环，只落显示结构合并。
 pub fn merge_rows(prev: &ConsoleDisplayLine, next: &ConsoleDisplayLine) -> ConsoleDisplayLine {
     let prev_w = line_width(prev);
+    // 合并后 next 的段整体接在 prev 段之后；按钮文本区间按 UTF-16 长度平移（不是半角格）。
+    let prev_text_units: i32 = prev
+        .segments
+        .iter()
+        .map(|s| s.text.encode_utf16().count() as i32)
+        .sum();
     let mut segments = prev.segments.clone();
     segments.extend(next.segments.iter().cloned());
     let mut buttons = prev.buttons.clone();
@@ -129,6 +135,12 @@ pub fn merge_rows(prev: &ConsoleDisplayLine, next: &ConsoleDisplayLine) -> Conso
         let mut shifted = b.clone();
         shifted.start_col += prev_w;
         shifted.end_col += prev_w;
+        if shifted.text_start >= 0 {
+            shifted.text_start += prev_text_units;
+        }
+        if shifted.text_end >= 0 {
+            shifted.text_end += prev_text_units;
+        }
         buttons.push(shifted);
     }
     ConsoleDisplayLine {

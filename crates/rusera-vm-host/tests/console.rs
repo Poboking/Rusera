@@ -188,3 +188,49 @@ fn sink_print_button_wait_frame_resize_trim_style() {
     assert_eq!(c.line_count(), 0);
     assert!(c.frame_snapshot().is_empty());
 }
+
+/// RA2-E：`print_button` 记精确 UTF-16 文本区间（重复 label 直指自己那段）；HTML 抽取器按钮记 -1；
+/// `merge_rows` 对 >=0 的区间按前行可见文本的 UTF-16 长度平移（不是半角格 width）。
+#[test]
+fn print_button_text_span_is_exact_and_merge_rows_shifts_utf16_units() {
+    use rusera_vm_host::host_logic::console_layout::merge_rows;
+    use rusera_vm_host::host_logic::console_model::HtmlOption;
+    let mut c = LineBufferConsole::new(80, 100);
+    c.print("继续A");
+    c.print_button("继续", ButtonValue::Int(1));
+    c.new_line();
+    c.print("𠮷漢"); // 3 个 UTF-16 单元、4 个半角格
+    c.print_button("OK", ButtonValue::Int(2));
+    c.push_html_option(&HtmlOption {
+        value: ButtonValue::Int(3),
+        label: "OK".to_string(),
+        generation: 0,
+        start_col: 4,
+        end_col: 6,
+        group_id: 0,
+        color_rgb: None,
+    });
+    c.new_line();
+    let lines = c.lines();
+    let first = &lines[0];
+    let second = &lines[1];
+    let u1: Vec<u16> = first.text_of().encode_utf16().collect();
+    assert_eq!((first.buttons[0].text_start, first.buttons[0].text_end), (3, 5));
+    assert_eq!(String::from_utf16(&u1[3..5]).unwrap(), "继续");
+    let u2: Vec<u16> = second.text_of().encode_utf16().collect();
+    assert_eq!((second.buttons[0].text_start, second.buttons[0].text_end), (3, 5));
+    assert_eq!(String::from_utf16(&u2[3..5]).unwrap(), "OK");
+    assert_eq!(second.buttons[0].start_col, 6); // 半角格列（display_cells 按 UTF-16 单元量：𠮷漢=6 格，与文本长度 3 不同）
+    assert_eq!((second.buttons[1].text_start, second.buttons[1].text_end), (-1, -1));
+
+    let merged = merge_rows(first, second);
+    let um: Vec<u16> = merged.text_of().encode_utf16().collect();
+    // 前行可见文本 UTF-16 长度 = 5（半角格是 9）→ 续行按钮 +5，不是 +9。
+    assert_eq!((merged.buttons[1].text_start, merged.buttons[1].text_end), (8, 10));
+    assert_eq!(String::from_utf16(&um[8..10]).unwrap(), "OK");
+    assert_eq!((merged.buttons[0].text_start, merged.buttons[0].text_end), (3, 5));
+    // HTML 来源按钮未知区间不平移；列坐标仍按半角格平移（4 + 9 = 13）。
+    assert_eq!((merged.buttons[2].text_start, merged.buttons[2].text_end), (-1, -1));
+    assert_eq!(merged.buttons[2].start_col, 13);
+    assert_eq!(merged.buttons[2].end_col, 15);
+}

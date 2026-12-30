@@ -78,6 +78,12 @@ pub struct DisplayButtonWire {
     pub group_id: i32,
     /// 按钮专属颜色 `0xRRGGBB`，`-1` 表示随段前景色。
     pub color_rgb: i32,
+    /// 按钮可见文本在本行可见文本（按序拼接 `segments[].text`）中的起始 UTF-16 下标（含）。
+    /// `-1` = 未知（HTML 抽取器近似按钮 / 旧生产端），消费端回退旧定位。
+    /// 生产端真相：`print_button` 的 label 段起始下标（精确）。
+    pub text_start: i32,
+    /// 按钮可见文本的结束 UTF-16 下标（不含）；`-1` = 未知。半开区间 `[text_start, text_end)`。
+    pub text_end: i32,
 }
 
 impl DisplayButtonWire {
@@ -91,6 +97,8 @@ impl DisplayButtonWire {
         out.put_i64(self.generation);
         out.put_i32(self.group_id);
         out.put_i32(self.color_rgb);
+        out.put_i32(self.text_start);
+        out.put_i32(self.text_end);
         Ok(())
     }
 
@@ -105,6 +113,8 @@ impl DisplayButtonWire {
             generation: r.read_i64()?,
             group_id: r.read_i32()?,
             color_rgb: r.read_i32()?,
+            text_start: r.read_i32()?,
+            text_end: r.read_i32()?,
         })
     }
 }
@@ -484,6 +494,8 @@ mod tests {
                     value_kind: 1,
                     str_value: "start".encode_utf16().collect(),
                     label: "开始".encode_utf16().collect(),
+                    text_start: 0,
+                    text_end: 2,
                     ..Default::default()
                 }],
                 images: vec![DisplayImageWire {
@@ -503,5 +515,53 @@ mod tests {
         };
         let bytes = reply.encode().unwrap();
         assert_eq!(SessionDisplayReply::decode(&bytes).unwrap(), reply);
+    }
+
+    #[test]
+    fn button_text_span_roundtrip_and_unknown_sentinel() {
+        let line = DisplayLineWire {
+            segments: vec![DisplaySegmentWire {
+                text: "请选择继续继续".encode_utf16().collect(),
+                ..Default::default()
+            }],
+            buttons: vec![
+                DisplayButtonWire {
+                    start_col: 4,
+                    end_col: 8,
+                    label: "继续".encode_utf16().collect(),
+                    text_start: 7,
+                    text_end: 9,
+                    ..Default::default()
+                },
+                DisplayButtonWire {
+                    start_col: 0,
+                    end_col: 2,
+                    label: "继续".encode_utf16().collect(),
+                    text_start: -1,
+                    text_end: -1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        line.encode_into(&mut bytes).unwrap();
+        let mut r = Reader::new(&bytes);
+        let back = DisplayLineWire::decode_from(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(back, line);
+        assert_eq!((back.buttons[0].text_start, back.buttons[0].text_end), (7, 9));
+        assert_eq!((back.buttons[1].text_start, back.buttons[1].text_end), (-1, -1));
+        // 新字段在 color_rgb 之后、下一块（images 计数）之前：单按钮行末 12 字节 = text_start i32 LE | text_end i32 LE | images.len u32。
+        let only = DisplayLineWire {
+            buttons: vec![line.buttons[0].clone()],
+            ..Default::default()
+        };
+        let mut b2 = Vec::new();
+        only.encode_into(&mut b2).unwrap();
+        let n = b2.len();
+        assert_eq!(&b2[n - 12..n - 8], &7i32.to_le_bytes());
+        assert_eq!(&b2[n - 8..n - 4], &9i32.to_le_bytes());
+        assert_eq!(&b2[n - 4..n], &0u32.to_le_bytes());
     }
 }
