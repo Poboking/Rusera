@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+pub mod dotnet_regex;
 pub mod pure;
 pub mod stateful;
 

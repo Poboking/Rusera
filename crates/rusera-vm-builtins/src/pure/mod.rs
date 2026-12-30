@@ -12,7 +12,6 @@ pub(crate) use crate::args::{opt_int, raw_code_err, req_int, req_str, required};
 
 mod codec;
 mod convert;
-mod dotnet_regex;
 mod math;
 mod strings;
 

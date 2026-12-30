@@ -237,25 +237,26 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let re = self.cached_regex(&pattern).map_err(|e| {
             self.code_error(&format!("REGEXPMATCH函数: 第2参数无法解析为正则表达式: {e}"))
         })?;
-        // 编译走 VM 级缓存；合法 UTF-16 精确投影，孤立代理显式 CodeEE（不投成 U+FFFD）。
-        let out = regexp_match_units(&re, src.units())
-            .map_err(|e| self.code_error(&e.message("REGEXPMATCH")))?;
+        let group_count = re.group_count() as i64;
+        let src_units = src.units();
 
         let has_arg2 = self.call_arg_expr(call_idx, 2)?.is_some();
         let has_arg3 = self.call_arg_expr(call_idx, 3)?.is_some();
 
         if has_arg3 {
             // 4 参：第 3 位 RefInt 收组数，第 4 位 RefString1D 收组值（Kotlin :1241-1255）。
-            let e2 = self.call_arg_expr(call_idx, 2)?.unwrap();
+            let e2 = self
+                .call_arg_expr(call_idx, 2)?
+                .ok_or_else(|| self.code_error("函数 REGEXPMATCH 的第 3 个参数必须是整数变量"))?;
             let count_var = self
                 .ref_var_from_expr(e2)
                 .ok_or_else(|| self.code_error("函数 REGEXPMATCH 的第 3 个参数必须是整数变量"))?;
-            self.write_int_var(count_var, out.group_count)?;
+            self.write_int_var(count_var, group_count)?;
 
             let e3 = self.call_arg_expr(call_idx, 3)?.unwrap();
             let kind = self.image().expr(e3).kind;
             if kind == EXPR_SYS_STR {
-                // 系统字符串一维数组（如 RESULTS）：按声明容量平铺写回。
+                // 系统字符串一维数组（如 RESULTS）：按声明容量平铺写回，写满后只计数。
                 let rec = self.image().expr(e3);
                 let (name, _idx) = self.sys_ref(rec.a)?;
                 let id = self
@@ -270,23 +271,29 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     return Err(self.code_error("函数 REGEXPMATCH 的第 4 个参数必须是 1 维字符串数组变量"));
                 }
                 let cap = def.dims.first().copied().unwrap_or(0) as usize;
-                for (n, g) in out.groups.iter().take(cap).enumerate() {
+                let out = regexp_match_units_capped(&re, src_units, cap)
+                    .map_err(|e| self.code_error(&e.message("REGEXPMATCH")))?;
+                for (n, g) in out.groups.iter().enumerate() {
                     self.sys.write_str(id, &[n as i64], g.clone())?;
                 }
-            } else {
-                // 局部/全局/形参/动态字符串数组：仅一维可收组值，写回错误原样上抛。
-                let (is_str, target, len) = self.resolve_scan_array(e3, "REGEXPMATCH")?;
-                if !is_str {
-                    return Err(self.code_error("函数 REGEXPMATCH 的第 4 个参数必须是 1 维字符串数组变量"));
-                }
-                if self.expr_array_rank(e3).is_some_and(|rank| rank != 1) {
-                    return Err(self.code_error("函数 REGEXPMATCH 的第 4 个参数必须是 1 维字符串数组变量"));
-                }
-                for (n, g) in out.groups.iter().take(len as usize).enumerate() {
-                    self.ref_write_str(target, n as u32, g.clone())?;
-                }
+                return Ok(Value::Int(out.count));
             }
-        } else if has_arg2 {
+            // 局部/全局/形参/动态字符串数组：仅一维可收组值，写回错误原样上抛。
+            let (is_str, target, len) = self.resolve_scan_array(e3, "REGEXPMATCH")?;
+            if !is_str {
+                return Err(self.code_error("函数 REGEXPMATCH 的第 4 个参数必须是 1 维字符串数组变量"));
+            }
+            if self.expr_array_rank(e3).is_some_and(|rank| rank != 1) {
+                return Err(self.code_error("函数 REGEXPMATCH 的第 4 个参数必须是 1 维字符串数组变量"));
+            }
+            let out = regexp_match_units_capped(&re, src_units, len as usize)
+                .map_err(|e| self.code_error(&e.message("REGEXPMATCH")))?;
+            for (n, g) in out.groups.iter().enumerate() {
+                self.ref_write_str(target, n as u32, g.clone())?;
+            }
+            return Ok(Value::Int(out.count));
+        }
+        if has_arg2 {
             // 3 参：第 3 位开关非 0 时 RESULT[1]=组数（含 0 组），RESULTS 接组值（Kotlin :1233-1240）。
             let switch = match self.eval_arg_at(call_idx, 2, depth)? {
                 None => 0,
@@ -300,25 +307,28 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     .resolve("RESULT")
                     .ok_or_else(|| self.code_error("RESULT 系统变量未定义"))?;
                 self.sys
-                    .write_int(result_id, &[1], out.group_count)?;
+                    .write_int(result_id, &[1], group_count)?;
                 // lowering 将脚本的 RESULT:1 映射为保留全局槽；必须与系统镜像双写。
-                self.write_int_var(VarRef::GlobalInt(1), out.group_count)?;
+                self.write_int_var(VarRef::GlobalInt(1), group_count)?;
                 if let Some(results_id) = self.sys.resolve("RESULTS") {
                     let cap = self
                         .sys
                         .def(results_id)
                         .and_then(|d| d.dims.first().copied())
                         .unwrap_or(0) as usize;
-                    for (n, g) in out.groups.iter().take(cap).enumerate() {
-                        self.sys
-                            .write_str(results_id, &[n as i64], g.clone())?;
+                    let out = regexp_match_units_capped(&re, src_units, cap)
+                        .map_err(|e| self.code_error(&e.message("REGEXPMATCH")))?;
+                    for (n, g) in out.groups.iter().enumerate() {
+                        self.sys.write_str(results_id, &[n as i64], g.clone())?;
                     }
+                    return Ok(Value::Int(out.count));
                 }
             }
         }
+        let out = regexp_match_units_capped(&re, src_units, 0)
+            .map_err(|e| self.code_error(&e.message("REGEXPMATCH")))?;
         Ok(Value::Int(out.count))
     }
-
     /// W25-L2 INRANGEARRAY/INRANGECARRAY：统计区间内落在半开 `[lo, hi)` 的元素个数
     /// （Kotlin `VarMethods.kt:219-220` 注册、`:688-726` `inRangeCount`；右开区间，`:682-684`）。
     /// 参数位 `[var, lo, hi, start?, end?]`；`chara=true` 走角色槽 `[chara_i, elem...]`。

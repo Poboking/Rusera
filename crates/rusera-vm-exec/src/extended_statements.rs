@@ -80,6 +80,25 @@ fn eval_str<S: FlatStmtSource>(e: &mut KernelExec<S>, idx: u32) -> Result<ErbStr
     e.eval_text(idx)
 }
 
+/// PICKUPCHARA 参数是否豁免范围检查：仅系统 MASTER/ASSI/TARGET（按定义 code 判定，
+/// 不是按名字字面量）。C# `Process.ScriptProc.cs:284`；Kotlin `StatementExecutor`
+/// 的 `isSystemVarCode` 同一口径。
+fn is_pickup_exempt<S: FlatStmtSource>(e: &KernelExec<S>, arg: u32) -> bool {
+    if arg == NO_EXPR {
+        return false;
+    }
+    let rec = e.image().expr(arg);
+    if rec.kind != crate::source::EXPR_SYS_INT {
+        return false;
+    }
+    let call = e.image().call_expr(rec.a);
+    let name = String::from_utf16_lossy(e.image().string(call.name));
+    ["MASTER", "ASSI", "TARGET"].iter().any(|probe| {
+        rusera_vm_store::var_size::variable_code(probe)
+            .is_some_and(|code| e.system_store().is_system_var_code(&name, code))
+    })
+}
+
 /// 把 W21L4 语句派发到宿主有状态通道（`HostBundle::invoke_stateful_named`）。
 /// 无宿主或宿主未注册该语句时显式报错（fail-closed，不做无害空操作）；
 /// 命令的真实状态变更（输入宏开关 / 序列）经 `HostBundle::invoke_stateful_statement`
@@ -362,9 +381,19 @@ pub(crate) fn h_w21_l4<S: FlatStmtSource>(
             }
             let mut buf = [NO_EXPR; W21L4_ARGS_MAX];
             buf[..raw.len()].copy_from_slice(raw);
+            let active = e.system_store().active_chara_count() as i64;
             let mut nos = Vec::with_capacity(arg_count as usize);
-            for &arg in buf.iter().take(arg_count as usize) {
-                nos.push(e.eval_int(arg)?);
+            for (i, &arg) in buf.iter().take(arg_count as usize).enumerate() {
+                let value = e.eval_int(arg)?;
+                // C# Process.ScriptProc.cs:284 / Kotlin StatementExecutor：MASTER/ASSI/TARGET
+                // 变量引用豁免（可合法取 -1）；其余参数逐条检查 0 <= v < active，报第 i+1 个。
+                if !is_pickup_exempt(e, arg) && (value < 0 || value >= active) {
+                    return Err(e.code_error(&format!(
+                        "命令PICKUPCHARA的第{}个参数的值({value})超过角色列表的范围",
+                        i + 1
+                    )));
+                }
+                nos.push(value);
             }
             e.system_store_mut()
                 .pickup_characters(&nos)

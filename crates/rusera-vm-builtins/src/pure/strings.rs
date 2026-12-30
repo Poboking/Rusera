@@ -17,12 +17,15 @@ fn regex_arg_text(fn_name: &str, arg_no: usize, value: &ErbStr) -> Result<String
         })
 }
 
-fn compile_regex(fn_name: &str, pattern: &str) -> Result<super::dotnet_regex::CompiledRegex, ErbError> {
-    super::dotnet_regex::compile(pattern).map_err(|e| match e {
-        super::dotnet_regex::CompileError::Unsupported(feature) => raw_code_err(format!(
+fn compile_regex(
+    fn_name: &str,
+    pattern: &str,
+) -> Result<std::rc::Rc<crate::dotnet_regex::CompiledRegex>, ErbError> {
+    crate::dotnet_regex::compile_cached(pattern).map_err(|e| match e {
+        crate::dotnet_regex::CompileError::Unsupported(feature) => raw_code_err(format!(
             "{fn_name}函数: 第2参数使用了 Rust 正则后端不支持的 .NET 正则特性（{feature}）"
         )),
-        super::dotnet_regex::CompileError::Syntax(detail) => raw_code_err(format!(
+        crate::dotnet_regex::CompileError::Syntax(detail) => raw_code_err(format!(
             "{fn_name}函数: 第2参数无法解析为正则表达式: {detail}"
         )),
     })
@@ -223,134 +226,6 @@ fn find_units(hay: &[u16], needle: &[u16], start: usize) -> i64 {
 // REPLACE（spec: FunctionMethodCreator.cs:5611-5690 ReplaceMethod；
 // Kotlin PureMethods.kt:993-1163）
 // ---------------------------------------------------------------------------
-
-/// `.NET Regex.Replace` 的替换语言展开（Kotlin `dotNetExpand` 同形；spec :5687）。
-/// `$$`→`$`、`$&`→整段匹配、`$``/`$'`→匹配前/后文、`$_`→整个输入、
-/// `$+`→最后成功捕获组、`$N`/`${N}`/`${name}`→对应组（未知/未闭合整段原样）。
-fn dotnet_replacement_expand(
-    regex: &super::dotnet_regex::CompiledRegex,
-    input: &str,
-    caps: &super::dotnet_regex::CapturesView<'_, '_>,
-    replacement: &str,
-) -> String {
-    fn group_value(caps: &super::dotnet_regex::CapturesView<'_, '_>, n: usize) -> String {
-        caps.get(n).map(|m| m.as_str().to_string()).unwrap_or_default()
-    }
-    let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-    let chars: Vec<char> = replacement.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c != '$' {
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if i + 1 >= chars.len() {
-            out.push('$');
-            i += 1;
-            continue;
-        }
-        let n = chars[i + 1];
-        match n {
-            '$' => {
-                out.push('$');
-                i += 2;
-            }
-            '&' => {
-                out.push_str(whole);
-                i += 2;
-            }
-            '`' => {
-                if let Some(m) = caps.get(0) {
-                    out.push_str(&input[..m.start()]);
-                }
-                i += 2;
-            }
-            '\'' => {
-                if let Some(m) = caps.get(0) {
-                    out.push_str(&input[m.end()..]);
-                }
-                i += 2;
-            }
-            '_' => {
-                out.push_str(input);
-                i += 2;
-            }
-            '+' => {
-                // .NET `$+`：取最后一个**编号捕获槽**的内容；该槽未参与匹配 → 空串
-                // （不回退到前面已匹配的组）。完全无捕获组时才回退整段匹配。
-                let last = if caps.len() > 1 {
-                    caps.get(caps.len() - 1).map(|m| m.as_str()).unwrap_or("")
-                } else {
-                    whole
-                };
-                out.push_str(last);
-                i += 2;
-            }
-            '{' => {
-                let mut close = None;
-                let mut k = i + 2;
-                while k < chars.len() {
-                    if chars[k] == '}' {
-                        close = Some(k);
-                        break;
-                    }
-                    k += 1;
-                }
-                match close {
-                    None => {
-                        out.extend(chars[i..].iter());
-                        i = chars.len();
-                    }
-                    Some(ci) => {
-                        let body: String = chars[i + 2..ci].iter().collect();
-                        let mut handled: Option<String> = None;
-                        if !body.is_empty() {
-                            if let Ok(num) = body.parse::<usize>() {
-                                if num < caps.len() {
-                                    handled = Some(group_value(caps, num));
-                                }
-                            } else if regex.has_capture_name(&body) {
-                                handled = Some(
-                                    caps.name(&body).map(|m| m.as_str().to_string()).unwrap_or_default(),
-                                );
-                            }
-                        }
-                        if let Some(v) = handled {
-                            out.push_str(&v);
-                        } else {
-                            out.extend(chars[i..=ci].iter());
-                        }
-                        i = ci + 1;
-                    }
-                }
-            }
-            '0'..='9' => {
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let numtxt: String = chars[i + 1..j].iter().collect();
-                if let Ok(num) = numtxt.parse::<usize>() {
-                    if num < caps.len() {
-                        out.push_str(&group_value(caps, num));
-                        i = j;
-                        continue;
-                    }
-                }
-                out.extend(chars[i..j].iter());
-                i = j;
-            }
-            _ => {
-                out.push('$');
-                i += 1;
-            }
-        }
-    }
-    out
-}
 
 /// 字面序数替换（非重叠；空 `from` 逐位插入，对齐 Kotlin `String.replace`）。
 fn replace_literal_units(s: &[u16], from: &[u16], to: &[u16]) -> Vec<u16> {
@@ -616,8 +491,8 @@ pub(super) fn invoke_with_warnings(
             let re = compile_regex(name, &pat)?;
             let input = regex_arg_text(name, 1, s)?;
             let out = re
-                .replace_all_with(&input, |caps| dotnet_replacement_expand(&re, &input, caps, &rep))
-                .map_err(|detail| raw_code_err(format!("{name}函数: 第2参数正则表达式执行失败: {detail}")))?;
+                .replace_all_dotnet(&input, &rep)
+                .map_err(|err| raw_code_err(err.message(name)))?;
             let units: Vec<u16> = out.encode_utf16().collect();
             Ok(Value::Str(ErbStr::from_units(&units)))
         }

@@ -139,7 +139,6 @@ fn unsupported_dotnet_features_stay_explicit_in_replace() {
         ("(?>a)", "原子组"),
         ("(a)\\1", "反向引用"),
         ("(?<x>a)\\k<x>", "命名反向引用"),
-        ("(?<x>a)(b)", "混用"),
         ("(?n)a", "内联选项"),
     ] {
         let msg = err_msg(invoke_named("REPLACE", &[s("aa"), s(pat), s("x")]).unwrap_err());
@@ -150,4 +149,27 @@ fn unsupported_dotnet_features_stay_explicit_in_replace() {
     // Linear-time shared subset keeps working.
     assert_eq!(out(&[s("AbC"), s("(?i)abc"), s("x")]), "x");
     assert_eq!(out(&[s("aba"), s("(?<x>a)"), s("${x}${x}")]), "aabaa");
+}
+
+/// KOTLIN-KERNEL-AUDIT（f91dd9b6b）同步：.NET 组号先未命名后命名，混用合法。
+#[test]
+fn mixed_named_unnamed_groups_follow_dotnet_numbering() {
+    // .NET: Regex.Replace("xy", "(?<b>x)(y)", "$1-$2-${b}-$+") == "y-x-x-x"
+    assert_eq!(out(&[s("xy"), s("(?<b>x)(y)"), s("$1-$2-${b}-$+")]), "y-x-x-x");
+    // .NET 编号里组 2 是命名组 x（未参与匹配）；最高编号组为空，不回退到 (b)。
+    assert_eq!(out(&[s("b"), s("(?<x>a)?(b)"), s("[$+]")]), "[]");
+    assert_eq!(out(&[s("b"), s("(?<x>a)?(b)"), s("[${x}]")]), "[]");
+    // ${name} 未参与匹配为空串；未知名字/非纯数字花括号保持原样。
+    assert_eq!(out(&[s("xy"), s("(?<b>x)(y)"), s("[${b}][${nope}][${+0}][${}]")]), "[x][${nope}][${+0}][${}]");
+}
+
+#[test]
+fn group_number_edges_match_dotnet_replacement_language() {
+    // 前导零；$1x 后接字母只取数字；越界编号整体原样。
+    assert_eq!(out(&[s("ab"), s("(a)(b)"), s("$01/${01}/$3/$1x")]), "a/a/$3/ax");
+    // 溢出 Int32 在模板解析阶段即报错，与是否命中无关。
+    for (bad, digits) in [("${999999999999}", "999999999999"), ("$999999999999", "999999999999")] {
+        let msg = err_msg(invoke_named("REPLACE", &[s("abc"), s("zzz"), s(bad)]).unwrap_err());
+        assert_eq!(msg, format!("REPLACE函数: 替换串中的组号超出上限({digits})"));
+    }
 }

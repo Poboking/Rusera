@@ -449,9 +449,6 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     pub(crate) data_charged: u64,
     /// M3b：STRDATA 选组用 SFMT（默认种子 0，宿主可 `reseed_rng`；确定性，不用墙钟）。
     pub(crate) rng: rusera_vm_rng::SharedRng,
-    /// FINDELEMENT/FINDLASTELEMENT 编译后的正则缓存；单 VM 线程访问，容量上限 32，满即清空。
-    pub(crate) regex_cache:
-        std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<regex::Regex>>>,
     /// W2-wire：注入的宿主端口组（`None` = 无宿主，有状态内建维持 `Unsupported`）。
     pub(crate) host: Option<HostBundle>,
     /// W2-wire：当前输入等待规格（`Awaiting::Input` 期间有效，离开等待即清）。
@@ -614,7 +611,6 @@ impl<S: FlatStmtSource> KernelExec<S> {
             data_table: DataTable::default(),
             data_charged: 0,
             rng: rusera_vm_rng::SharedRng::new(0),
-            regex_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             host: None,
             wait_spec: None,
             wait_default_int: 0,
@@ -2055,22 +2051,16 @@ impl<S: FlatStmtSource> KernelExec<S> {
             .unwrap_or(-1)
     }
 
-    /// 全内核共享正则缓存策略：单 VM 线程 RefCell；最多 256 条，满即清空重新计。
+    /// 正则编译经 `dotnet_regex::compile_cached`（共享 .NET 组号映射 + 有界 LRU 256）；
+    /// exec 与纯内建共用同一边界，避免两套缓存与两套语法口径。
     pub(crate) fn cached_regex(
         &self,
         pattern: &str,
-    ) -> Result<std::rc::Rc<regex::Regex>, regex::Error> {
-        const REGEX_CACHE_LIMIT: usize = 256;
-        if let Some(re) = self.regex_cache.borrow().get(pattern) {
-            return Ok(std::rc::Rc::clone(re));
-        }
-        let re = std::rc::Rc::new(regex::Regex::new(pattern)?);
-        let mut cache = self.regex_cache.borrow_mut();
-        if cache.len() >= REGEX_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(pattern.to_string(), std::rc::Rc::clone(&re));
-        Ok(re)
+    ) -> Result<
+        std::rc::Rc<rusera_vm_builtins::dotnet_regex::CompiledRegex>,
+        rusera_vm_builtins::dotnet_regex::CompileError,
+    > {
+        rusera_vm_builtins::dotnet_regex::compile_cached(pattern)
     }
 
     pub(crate) fn exec_error(&self, kind: ExecErrorKind, msg: &str) -> ErbError {

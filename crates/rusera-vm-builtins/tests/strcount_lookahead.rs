@@ -90,13 +90,19 @@ fn positive_negative_lookarounds_match_dotnet_counts() {
 }
 
 #[test]
+fn mixed_named_unnamed_groups_are_accepted() {
+    // KOTLIN-KERNEL-AUDIT 同步：.NET 允许命名/未命名混用，按 .NET 组号映射计数。
+    assert_eq!(count("W1W2 W1W2", "(?<word>W1)(W2)"), 2);
+    assert_eq!(count("W2 W1", "(?<word>W1)(W2)"), 0);
+}
+
+#[test]
 fn other_dotnet_only_features_are_still_explicitly_rejected() {
     for (pat, feature) in [
         ("(W1)\\1", "反向引用"),
         ("(?<word>W1)\\k<word>", "命名反向引用"),
         ("(?>W1|W2)", "原子组"),
         ("(?(1)W1|W2)", "条件组"),
-        ("(?<word>W1)(W2)", "混用"),
         ("(?n)(W1)", "内联选项"),
     ] {
         assert_unsupported("W1 W2", pat, feature);

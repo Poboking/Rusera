@@ -1,9 +1,9 @@
-//! REGEXPMATCH / FINDELEMENT 共用的 UTF-16 ↔ Rust `regex` UTF-8 投影边界。
+//! REGEXPMATCH / FINDELEMENT 共用的 UTF-16 ↔ Rust 正则 UTF-8 投影边界。
 //!
 //! Kotlin 权威实现 `dotNetRegex`（`fn/PureMethods.kt:1031-1035`）是 JVM `Regex`；
 //! JDK Pattern 在 UTF-16 输入上按 Unicode code point 匹配，但合法代理对的两个代码元
 //! 可被单个 `.`/字符类/量词原子覆盖，也允许孤立代理项作为单个 input char 匹配。
-//! Rust `regex` 只能匹配合法 Unicode 标量串，因此：
+//! Rust 正则只能匹配合法 Unicode 标量串，因此：
 //! - 合法 UTF-16（ASCII/中文/emoji 代理对）：转成 Rust `String`，匹配返回的 UTF-8
 //!   字节偏移必须精确落在投影边界，再映射回原始 UTF-16 code-unit 下标；组值按原始
 //!   code units 无损切片回写。
@@ -11,8 +11,11 @@
 //!   U+FFFD 后把替换符当原字符参与匹配；调用方统一转 CodeEE。
 //! - 非边界字节偏移：同样显式内部投影错误，不再 `unwrap_or(0)` 静默夹到开头。
 //!
-//! Rust regex 本身不支持的 lookaround/反向引用继续由编译错误显式拒绝；其 Unicode
-//! 字符类默认覆盖标量，与 JDK `(?U)`/ICU Unicode 类在合法标量输入上对齐。
+//! 编译统一走 `rusera_vm_builtins::dotnet_regex`：普通模式线性 regex 后端，lookaround
+//! 走 fancy-regex 回溯后端；捕获组按 `DotNetGroupMap` 的 .NET 组号顺序输出，
+//! 与 Kotlin 审计修复（f91dd9b6b）一致。
+
+use rusera_vm_builtins::dotnet_regex::CompiledRegex;
 
 use super::*;
 
@@ -33,11 +36,12 @@ pub(crate) enum RegexUtf16Error {
         offset: usize,
     },
     InvalidUtf16,
+    Engine(String),
 }
 
 impl RegexUtf16Error {
     pub(crate) fn message(&self, fn_name: &str) -> String {
-        match *self {
+        match self {
             Self::LoneSurrogate { part, index, unit } => {
                 let arg = match part {
                     RegexUtf16Part::Input => "第1参数（待匹配文本）",
@@ -52,6 +56,9 @@ impl RegexUtf16Error {
             ),
             Self::InvalidUtf16 => {
                 format!("{fn_name}函数: 输入不是可投影的合法UTF-16文本")
+            }
+            Self::Engine(detail) => {
+                format!("{fn_name}函数: 第2参数正则表达式执行失败: {detail}")
             }
         }
     }
@@ -138,13 +145,16 @@ impl Utf16RegexText {
 
 /// UTF-16 正则命中：合法输入按原标量投影匹配；孤立代理/非边界映射显式错误。
 pub(crate) fn regex_hit_units(
-    re: &regex::Regex,
+    re: &CompiledRegex,
     units: &[u16],
     exact: bool,
 ) -> Result<bool, RegexUtf16Error> {
     let mapped = Utf16RegexText::try_new(units)?;
-    Ok(match re.find(&mapped.text) {
-        Some(m) => !exact || (m.start() == 0 && m.end() == mapped.text.len()),
+    let hit = re
+        .find_span(&mapped.text)
+        .map_err(RegexUtf16Error::Engine)?;
+    Ok(match hit {
+        Some((start, end)) => !exact || (start == 0 && end == mapped.text.len()),
         None => false,
     })
 }
@@ -152,38 +162,71 @@ pub(crate) fn regex_hit_units(
 #[derive(Debug)]
 pub(crate) struct RegexpUnits {
     pub(crate) count: i64,
-    pub(crate) group_count: i64,
     pub(crate) groups: Vec<ErbStr>,
 }
 
-/// REGEXPMATCH 全量捕获：匹配序 × 组序（含 0 组），原始 UTF-16 切片无损回写。
-pub(crate) fn regexp_match_units(
-    re: &regex::Regex,
+/// REGEXPMATCH 捕获：匹配序 × .NET 组序（含 0 组），原始 UTF-16 切片无损回写。
+/// `cap` 限制实际物化的组值数量（仍继续扫描全部匹配以得到 `count`），对应 Kotlin
+/// 逐匹配写回、写满目标数组后只计数的语义；`usize::MAX` 表示全量物化。
+pub(crate) fn regexp_match_units_capped(
+    re: &CompiledRegex,
     src: &[u16],
+    cap: usize,
 ) -> Result<RegexpUnits, RegexUtf16Error> {
     let mapped = Utf16RegexText::try_new(src)?;
-    let group_count = re.captures_len() as i64;
+    let meta = re.group_map();
+    let group_count = meta.count();
     let mut groups = Vec::new();
     let mut count = 0i64;
-    for caps in re.captures_iter(&mapped.text) {
+    let mut utf16_err: Option<RegexUtf16Error> = None;
+    let scan = re.for_each_captures(&mapped.text, |caps| {
         count += 1;
-        for g in 0..group_count as usize {
-            let value = match caps.get(g) {
+        if groups.len() >= cap {
+            return Ok(());
+        }
+        for g in 0..group_count {
+            if groups.len() >= cap {
+                break;
+            }
+            let backend_idx = meta.backend_index(g).unwrap_or(0);
+            let value = match caps.get(backend_idx) {
                 Some(m) => {
-                    let start = mapped
-                        .unit_at(m.start())
-                        .ok_or(RegexUtf16Error::NonBoundaryOffset { offset: m.start() })?;
-                    let end = mapped
-                        .unit_at(m.end())
-                        .ok_or(RegexUtf16Error::NonBoundaryOffset { offset: m.end() })?;
+                    let start = match mapped.unit_at(m.start()) {
+                        Some(v) => v,
+                        None => {
+                            utf16_err = Some(RegexUtf16Error::NonBoundaryOffset { offset: m.start() });
+                            return Err(String::new());
+                        }
+                    };
+                    let end = match mapped.unit_at(m.end()) {
+                        Some(v) => v,
+                        None => {
+                            utf16_err = Some(RegexUtf16Error::NonBoundaryOffset { offset: m.end() });
+                            return Err(String::new());
+                        }
+                    };
                     ErbStr::from_units(&src[start..end])
                 }
                 None => ErbStr::empty(),
             };
             groups.push(value);
         }
+        Ok(())
+    });
+    if let Some(err) = utf16_err {
+        return Err(err);
     }
-    Ok(RegexpUnits { count, group_count, groups })
+    scan.map_err(RegexUtf16Error::Engine)?;
+    Ok(RegexpUnits { count, groups })
+}
+
+/// 全量物化入口（测试与需要全部组值的调用方）。
+#[cfg(test)]
+pub(crate) fn regexp_match_units(
+    re: &CompiledRegex,
+    src: &[u16],
+) -> Result<RegexpUnits, RegexUtf16Error> {
+    regexp_match_units_capped(re, src, usize::MAX)
 }
 
 /// 一次标量输入的 REGEXPMATCH 纯计算结果（测试/纯标量便利入口）。
@@ -198,28 +241,24 @@ pub(crate) struct RegexpOutcome {
 /// 标量 `&str` 便利入口；ERB 路径一律走 `regex_pattern_from_units` + `regexp_match_units`。
 #[cfg(test)]
 pub(crate) fn regexp_match(src: &str, pattern: &str) -> Result<RegexpOutcome, String> {
-    let re = regex::Regex::new(pattern).map_err(|e| {
-        format!("REGEXPMATCH函数: 第2参数无法解析为正则表达式: {e}")
-    })?;
-    let group_count = re.captures_len() as i64;
-    let mut groups = Vec::new();
-    let mut count = 0i64;
-    for caps in re.captures_iter(src) {
-        count += 1;
-        for g in 0..group_count as usize {
-            let value = caps
-                .get(g)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-            groups.push(value);
-        }
-    }
-    Ok(RegexpOutcome { count, group_count, groups })
+    let re = rusera_vm_builtins::dotnet_regex::compile(pattern)
+        .map_err(|e| format!("REGEXPMATCH函数: 第2参数无法解析为正则表达式: {e}"))?;
+    let units: Vec<u16> = src.encode_utf16().collect();
+    let out = regexp_match_units(&re, &units).map_err(|e| e.message("REGEXPMATCH"))?;
+    Ok(RegexpOutcome {
+        count: out.count,
+        group_count: re.group_count() as i64,
+        groups: out.groups.iter().map(|g| g.to_string()).collect(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rx(pattern: &str) -> CompiledRegex {
+        rusera_vm_builtins::dotnet_regex::compile(pattern).unwrap()
+    }
 
     #[test]
     fn count_and_flatten_groups() {
@@ -234,6 +273,23 @@ mod tests {
     }
 
     #[test]
+    fn dotnet_group_numbering_and_lookaround_in_regexpmatch() {
+        // .NET: group 1 = unnamed (y), group 2 = named b. Kotlin REGEXPMATCH emits this order.
+        let o = regexp_match("xy", "(?<b>x)(y)").unwrap();
+        assert_eq!(o.count, 1);
+        assert_eq!(o.group_count, 3);
+        assert_eq!(o.groups, vec!["xy", "y", "x"]);
+        // Unmatched group emits empty string; group count still includes it.
+        let o = regexp_match("b", "(?<x>a)?(b)").unwrap();
+        assert_eq!(o.group_count, 3);
+        assert_eq!(o.groups, vec!["b", "b", ""]);
+        // Look-around goes through the fancy backend in REGEXPMATCH too.
+        let o = regexp_match("foo bar baz", "(?<=foo )\\w+(?= baz)").unwrap();
+        assert_eq!(o.count, 1);
+        assert_eq!(o.groups, vec!["bar"]);
+    }
+
+    #[test]
     fn bad_pattern_matches_kotlin_message() {
         let err = regexp_match("x", "[").unwrap_err();
         assert!(err.contains("第2参数无法解析为正则表达式"), "got: {err}");
@@ -242,7 +298,7 @@ mod tests {
     #[test]
     fn utf16_projection_maps_ascii_chinese_and_emoji_code_units() {
         // JDK probe: "a1 b2" / ([a-z])(\d) → [0,2],[3,5] UTF-16 indices.
-        let re = regex::Regex::new("([a-z])(\\d)").unwrap();
+        let re = rx("([a-z])(\\d)");
         let units: Vec<u16> = "a1 b2".encode_utf16().collect();
         let out = regexp_match_units(&re, &units).unwrap();
         assert_eq!(out.count, 2);
@@ -251,7 +307,7 @@ mod tests {
         assert_eq!(String::from_utf16(out.groups[3].units()).unwrap(), "b2");
 
         // JDK Pattern 在 Unicode 输入把 emoji 作为一个 code point：`.` 先吃 emoji（2 个 code unit）再吃 A。
-        let dot = regex::Regex::new(".").unwrap();
+        let dot = rx(".");
         let emoji: Vec<u16> = "😀A".encode_utf16().collect();
         let out = regexp_match_units(&dot, &emoji).unwrap();
         assert_eq!(out.count, 2);
@@ -259,12 +315,12 @@ mod tests {
         assert_eq!(out.groups[1].units(), &emoji[2..]);
 
         // 中文/全角在 JDK (?U) 的 \w/\d 与 Rust Unicode 类均按标量覆盖。
-        let word = regex::Regex::new("\\w+").unwrap();
+        let word = rx("\\w+");
         let units: Vec<u16> = "中文Ａ_!".encode_utf16().collect();
         let out = regexp_match_units(&word, &units).unwrap();
         assert_eq!(out.count, 1);
         assert_eq!(out.groups[0].units().len(), 4);
-        let digit = regex::Regex::new("\\d+").unwrap();
+        let digit = rx("\\d+");
         let units: Vec<u16> = "１２3x".encode_utf16().collect();
         let out = regexp_match_units(&digit, &units).unwrap();
         assert_eq!(out.groups[0].units().len(), 3);
@@ -273,33 +329,33 @@ mod tests {
     #[test]
     fn utf16_projection_classes_quantifiers_anchors_and_multiline() {
         let emoji: Vec<u16> = "x😀y".encode_utf16().collect();
-        let cap = regex::Regex::new("^x(.)y$").unwrap();
+        let cap = rx("^x(.)y$");
         let out = regexp_match_units(&cap, &emoji).unwrap();
         assert_eq!(out.groups[0].units(), &emoji[..4]);
         assert_eq!(out.groups[1].units(), &emoji[1..3]);
-        let class = regex::Regex::new("[😀中]").unwrap();
+        let class = rx("[😀中]");
         let units: Vec<u16> = "A😀中".encode_utf16().collect();
         let out = regexp_match_units(&class, &units).unwrap();
         assert_eq!(out.count, 2);
         assert_eq!(out.groups[0].units(), &units[1..3]);
         assert_eq!(out.groups[1].units(), &units[3..4]);
-        let quant = regex::Regex::new("😀{2}").unwrap();
+        let quant = rx("😀{2}");
         let units: Vec<u16> = "😀😀x".encode_utf16().collect();
         let out = regexp_match_units(&quant, &units).unwrap();
         assert_eq!(out.groups[0].units().len(), 4);
 
         let units: Vec<u16> = "a\nb".encode_utf16().collect();
-        assert!(!regex_hit_units(&regex::Regex::new("^b$").unwrap(), &units, false).unwrap());
-        assert!(regex_hit_units(&regex::Regex::new("(?m)^b$").unwrap(), &units, false).unwrap());
-        assert!(!regex_hit_units(&regex::Regex::new("zzz").unwrap(), &units, true).unwrap());
+        assert!(!regex_hit_units(&rx("^b$"), &units, false).unwrap());
+        assert!(regex_hit_units(&rx("(?m)^b$"), &units, false).unwrap());
+        assert!(!regex_hit_units(&rx("zzz"), &units, true).unwrap());
     }
 
     #[test]
     fn lone_surrogates_are_explicit_errors_not_fffd_matches() {
         let lone_hi = [0xD83D];
         let lone_lo = [0xDC00];
-        let dot = regex::Regex::new(".").unwrap();
-        let replacement = regex::Regex::new("\u{FFFD}").unwrap();
+        let dot = rx(".");
+        let replacement = rx("\u{FFFD}");
         for units in [&lone_hi[..], &lone_lo[..]] {
             for re in [&dot, &replacement] {
                 let err = regex_hit_units(re, units, true).unwrap_err();

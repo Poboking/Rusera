@@ -227,8 +227,11 @@ fn regexpmatch_scalar_unicode_classes_quantifiers_and_unsupported_constructs() {
     assert_eq!(pair("a\nb", "(?m)^b$").unwrap(), 1);
     assert_eq!(pair("a\nb", "^b$").unwrap(), 0);
     // UTF-16-only/surrogate escapes and non-regular constructs are compile-time explicit errors, not 0/false.
-    for (src, pat) in [("x", "\\uD800"), ("aa", "(a)\\1"), ("x", "(?=x)x")] {
+    for (src, pat) in [("x", "\\uD800"), ("aa", "(a)\\1"), ("x", "(?=x)x\\1")] {
         let err = pair(src, pat).unwrap_err();
         assert!(err.contains("第2参数无法解析为正则表达式"), "{pat}: {err}");
     }
+    // KOTLIN-KERNEL-AUDIT 同步：lookaround 与命名/未命名混用组现在走同一编译边界。
+    assert_eq!(pair("x", "(?=x)x").unwrap(), 1);
+    assert_eq!(pair("xy", "(?<b>x)(y)").unwrap(), 1);
 }

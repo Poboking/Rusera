@@ -63,9 +63,9 @@ pub(crate) fn truthy(v: &Value) -> Option<bool> {
     }
 }
 
-pub(crate) use regexp_core::{
-    regex_hit_units, regex_pattern_from_units, regexp_match_units,
-};
+pub(crate) use regexp_core::{regex_hit_units, regex_pattern_from_units, regexp_match_units_capped};
+#[cfg(test)]
+pub(crate) use regexp_core::regexp_match_units;
 
 pub(crate) fn int_of(v: &Value) -> Option<i64> {
     match v {
@@ -3856,7 +3856,7 @@ mod pod_eval_regressions {
 
     #[test]
     fn regexp_exports_reject_lone_surrogates_instead_of_matching_replacement_char() {
-        let re = regex::Regex::new(".").unwrap();
+        let re = rusera_vm_builtins::dotnet_regex::compile(".").unwrap();
         let out = regexp_match_units(&re, &[0xD83D, b'a' as u16]).unwrap_err();
         assert!(matches!(
             out,
@@ -3866,7 +3866,7 @@ mod pod_eval_regressions {
                 unit: 0xD83D,
             }
         ));
-        let replacement = regex::Regex::new("\u{FFFD}").unwrap();
+        let replacement = rusera_vm_builtins::dotnet_regex::compile("\u{FFFD}").unwrap();
         assert!(regex_hit_units(&replacement, &[0xD83D], true).is_err());
         assert!(regex_hit_units(&replacement, &[0xDC00], true).is_err());
         let out = regexp_match_units(&re, &[0xD83D, 0xDE00, b'a' as u16]).unwrap();

@@ -872,6 +872,19 @@ impl VariableStore {
         self.def_id(name).ok_or_else(|| StoreFault::Undefined { name: name.to_string() })
     }
 
+    /// 当前作用域解析到的 `name` 是否恰为指定 `code` 的系统变量定义。
+    /// 用于 PICKUPCHARA 等按 `Identifier.Code` 豁免的站点（C# `Process.ScriptProc.cs:284`；
+    /// Kotlin `VariableStore.isSystemVarCode`）。
+    pub fn is_system_var_code(&self, name: &str, code: u32) -> bool {
+        let Some(id) = self.def_id(name) else {
+            return false;
+        };
+        let Some(def) = self.def_by_id(id) else {
+            return false;
+        };
+        !def.is_user && crate::var_size::variable_code(&def.name) == Some(code)
+    }
+
     /// 角色槽**预分配容量**（SoA 银行长度，构造时给定，默认 128/256）。
     ///
     /// 这不是官方 `CharacterList.Count`：后者是活跃登记数，见 [`Self::active_chara_count`]。
@@ -1310,14 +1323,24 @@ impl VariableStore {
 
     fn pickup_characters_inner(&mut self, no_list: &[i64]) -> Result<(), StoreFault> {
         // 先校验完整名单；禁止先清指针后才发现越界，把失败留在半改状态。
+        // 去重 + 跳过负数（保持首次出现序），head/next 把原先 O(n²) 的
+        // `contains`/`indexOf` 压到 O(n)，与原写法逐句等价（Kotlin :1295-1317）。
         let mut picked: Vec<i64> = Vec::new();
+        let mut heads: std::collections::HashMap<i64, isize> = std::collections::HashMap::new();
         for &v in no_list {
             if v >= 0 && v as usize >= self.chara_active {
                 return Err(StoreFault::CharaOor { name: "PICKUPCHARA".to_string(), arg_no: 1, val: v });
             }
-            if v >= 0 && !picked.contains(&v) {
+            if v >= 0 && !heads.contains_key(&v) {
+                heads.insert(v, -1);
                 picked.push(v);
             }
+        }
+        let mut next = vec![-1isize; picked.len()];
+        for idx in (0..picked.len()).rev() {
+            let v = picked[idx];
+            next[idx] = heads.get(&v).copied().unwrap_or(-1);
+            heads.insert(v, idx as isize);
         }
         let old_target = self.read_chara_pointer("TARGET")?;
         let old_assi = self.read_chara_pointer("ASSI")?;
@@ -1332,10 +1355,11 @@ impl VariableStore {
             let jl = j as i64;
             if picked[j] != jl {
                 self.swap_characters(picked[j], jl)?;
-                if let Some(k) = picked.iter().position(|&x| x == jl) {
-                    if k > j {
-                        picked[k] = picked[j];
-                    }
+                let k = heads.get(&jl).copied().unwrap_or(-1);
+                if k > j as isize {
+                    let k = k as usize;
+                    picked[k] = picked[j];
+                    heads.insert(jl, next[k]);
                 }
             }
             if self.read_chara_pointer("TARGET")? < 0 && picked[j] == old_target {
@@ -3650,6 +3674,42 @@ mod store_behavior_tests {
         assert_eq!(s.read_int("TARGET", &[0]).unwrap(), 1);
         assert_eq!(s.read_int("ASSI", &[0]).unwrap(), 2);
         assert_eq!(s.read_int("MASTER", &[0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn pickup_dedups_duplicates_and_rebinds_pointers_like_kotlin_head_chain() {
+        let mut s = VariableStore::new_system(5);
+        s.set_active_chara_count(5).unwrap();
+        s.write_int("TARGET", &[0], 3).unwrap();
+        // Kotlin KernelAuditFixTest.pickupCharactersDedupSwapAndPointerRebind 同形：
+        // 重复 3 + 负数项：去重跳负后 picked = [3,1]，逐个换位并重绑 TARGET。
+        s.pickup_characters(&[3, 1, 3, -1]).unwrap();
+        assert_eq!(s.active_chara_count(), 2);
+        assert_eq!(s.read_int("TARGET", &[0]).unwrap(), 0);
+
+        // Kotlin pickupCharactersDuplicateRewriteKeepsFirstIndexSemantics 同形：
+        // picked = [1,0,2]：j=0 交换后回写 picked[1]=1，j=1 跳过，最终仍 3 个角色。
+        let mut s = VariableStore::new_system(3);
+        s.set_active_chara_count(3).unwrap();
+        s.pickup_characters(&[1, 0, 2]).unwrap();
+        assert_eq!(s.active_chara_count(), 3);
+    }
+
+    #[test]
+    fn is_system_var_code_matches_resolved_definition_code() {
+        let s = VariableStore::new_system(1);
+        let target = crate::var_size::variable_code("TARGET").unwrap();
+        assert!(s.is_system_var_code("TARGET", target));
+        assert!(s.is_system_var_code("target", target), "名字解析大小写不敏感");
+        assert!(!s.is_system_var_code("TARGET", target + 1));
+        assert!(!s.is_system_var_code("NO_SUCH_VAR", target));
+
+        // 同名用户变量不是系统变量：即便 code 字面匹配也不得豁免。
+        let mut user = VariableStore::empty(1);
+        let mut user_def = crate::layout::make_def("TARGET", Storage::GInt1, 0, &[1], true);
+        user_def.is_user = true;
+        user.try_define(user_def).unwrap();
+        assert!(!user.is_system_var_code("TARGET", target));
     }
 
     #[test]
