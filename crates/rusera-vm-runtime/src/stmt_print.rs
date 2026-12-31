@@ -222,30 +222,70 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                     .unwrap_or(false);
                 let is_forms = is_forms_by_name || (*bits & PRINT_BIT_IS_FORMS) != 0;
                 if is_forms {
-                    // PRINTFORMS 的语义是求值后再当 FORM 源码解析。当前 exec 没有运行期
-                    // 表达式重入端口：仅对可静态证明“无 `{`/`%` 占位”的串保留直出；
-                    // 其余显式 Unsupported，绝不按原文静默输出。
-                    let static_text = if arg.is_const {
-                        let s = self.print_const_string(
-                            arg,
-                            pc,
-                            "PRINTFORMS const argument lacks konst payload",
-                        )?;
-                        Some(s)
-                    } else {
+                    // PRINTFORMS 的语义是求值后再当 FORM 源码解析。
+                    // - 编译器已将「字面量实参」二段解析前移成 FormStringTerm（Kotlin
+                    //   ArgBuilders.strExpression），这里遇到 FormString 节点直接按普通
+                    //   FORM 模板降级，`%expr%` / `{expr}` 均按原语义展开。
+                    // - 非常量实参（如 NAME_FROM_PLACE(...)、STR:变量）在原版运行期做
+                    //   二段解析；其求值结果若不含 `{`/`%` 占位，二段解析即恒等变换，
+                    //   直接按普通字符串输出（OP_PRINTV）。语料中这类实参只产生地名/
+                    //   数字/提示文本，不含 FORM 占位；含占位的动态串仍显式 Unsupported，
+                    //   绝不把占位符当普通文本静默输出。
+                    if !arg.is_const {
                         let n = self.single_node(&arg.body, pc)?;
-                        match self.code.sarena.get(n as usize) {
-                            None if n == u32::MAX => Some(""),
-                            Some(ExprNode::StrLiteral { value, .. }) => Some(value.as_str()),
-                            _ => None,
+                        if n == u32::MAX {
+                            let form = self.emit.b.literal_form("");
+                            out.push(PendingStmt {
+                                op: OP_PRINT,
+                                site: if default_fore {
+                                    PendingSite::PrintDefaultFore { form, newline, wait }
+                                } else {
+                                    PendingSite::Print { form, newline, wait }
+                                },
+                            });
+                            return Ok(out);
                         }
-                    };
-                    let Some(text) = static_text else {
-                        return unsupported(
-                            pc,
-                            "PRINTFORMS runtime second FORM parse is not wired in exec",
-                        );
-                    };
+                        if let Some(ExprNode::FormString { .. }) = self.code.sarena.get(n as usize) {
+                            let pending = self
+                                .lower_stmt_form(Arena::Stmt, n, pc)?
+                                .into_print(newline, wait, default_fore);
+                            out.push(pending);
+                            return Ok(out);
+                        }
+                        if let Some(ExprNode::StrLiteral { value, .. }) = self.code.sarena.get(n as usize) {
+                            if value.contains('{') || value.contains('%') {
+                                return unsupported(
+                                    pc,
+                                    "PRINTFORMS string contains runtime FORM placeholders; second parse is not wired in exec",
+                                );
+                            }
+                            let form = self.emit.b.literal_form(value.as_str());
+                            out.push(PendingStmt {
+                                op: OP_PRINT,
+                                site: if default_fore {
+                                    PendingSite::PrintDefaultFore { form, newline, wait }
+                                } else {
+                                    PendingSite::Print { form, newline, wait }
+                                },
+                            });
+                            return Ok(out);
+                        }
+                        let e = self.lower_expr(Arena::Stmt, n, pc)?;
+                        out.push(PendingStmt {
+                            op: OP_PRINTV,
+                            site: if default_fore {
+                                PendingSite::PrintValueDefaultFore { expr: e, newline, wait }
+                            } else {
+                                PendingSite::PrintValue { expr: e, newline, wait }
+                            },
+                        });
+                        return Ok(out);
+                    }
+                    let text = self.print_const_string(
+                        arg,
+                        pc,
+                        "PRINTFORMS const argument lacks konst payload",
+                    )?;
                     if text.contains('{') || text.contains('%') {
                         return unsupported(
                             pc,
@@ -253,7 +293,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                         );
                     }
                     // 已静态证明无任何 FORM 占位，二次解析是恒等变换：直接按字面文本发射
-                    // 普通 OP_PRINT，不把必然失败的 OP_PRINT_FORMS 交给尚无运行期重入的 exec。
+                    // 普通 OP_PRINT。
                     let form = self.emit.b.literal_form(text);
                     out.push(PendingStmt {
                         op: OP_PRINT,

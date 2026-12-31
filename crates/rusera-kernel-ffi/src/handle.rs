@@ -1815,7 +1815,7 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
         }
     }
 
-    let generation = sink.generation();
+    let generation = sink.current_button_generation();
     let deleted_lines = sink.deleted_lines() as u64;
     let width = sink.width();
     let style_flags_final = style_flags;

@@ -12,7 +12,8 @@
 //! 这些依赖渲染层几何或宿主时钟/协程，留待渲染端口与 exec 接线批次；本结构是真实可跑的
 //! 行缓冲状态机，不是空壳。
 
-use super::console_layout::{line_width, segments_of, text_of};
+use super::button_string::split_button;
+use super::console_layout::{line_width, segment_width, segments_of, text_of};
 use super::console_model::{
     ButtonValue, ConsoleButton, ConsoleDisplayLine, ConsoleImageRef, ConsoleOptionSnapshot,
     ConsoleSegment, ConsoleWaitRequest, HtmlOption, LineAlign, PlacedButton, SegmentKind,
@@ -78,6 +79,12 @@ impl LineBufferConsole {
 
     pub fn width(&self) -> i32 {
         self.width
+    }
+
+    /// 当前可点按钮世代（`lastButtonGeneration`）：无按钮页面上也已前移，
+    /// 用来判定屏幕上保留的旧按钮是否还属于本页。
+    pub fn current_button_generation(&self) -> i64 {
+        self.button_gen.last_generation_value()
     }
 
     /// `resize`（`LineBufferConsoleSink.kt:737`）：headless 不做重排，仅更新宽度并返回是否变化。
@@ -628,7 +635,142 @@ impl LineBufferConsole {
         }
     }
 
+    /// 行尾自动按钮切分（对应 Kotlin `LineBufferConsoleSink.splitAutoButtons` /
+    /// 原版 `PrintStringBuffer.fromCssToButton`）：普通文本里的 `[123]` 在行提交前切为
+    /// `SegmentKind::Button` 段并登记同源的 `ConsoleButton`（Int 值 + 当前世代）。
+    ///
+    /// 只处理连续的 `SegmentKind::Text` 段（显式 PRINTBUTTON / HTML / PRINTPLAIN 断组），
+    /// 拼串后调用 [`split_button`]，按字符区间把切分结果映射回段；可选片合并为一段按钮，
+    /// 文本与宽度不变，保证既有显式按钮列区间不漂移。HTML 段不参与。
+    fn split_auto_buttons(&mut self, line: &mut ConsoleDisplayLine) {
+        let has_candidate = line.segments.iter().any(|s| {
+            s.kind == SegmentKind::Text && (s.text.contains('[') || s.text.contains(']'))
+        });
+        if !has_candidate {
+            return;
+        }
+        let old_segments = std::mem::take(&mut line.segments);
+        let mut new_segments: Vec<ConsoleSegment> = Vec::with_capacity(old_segments.len() + 4);
+        let mut new_auto_buttons: Vec<ConsoleButton> = Vec::new();
+        let mut utf16_cursor: i32 = 0;
+        let mut col: i32 = 0;
+        let mut i = 0usize;
+        while i < old_segments.len() {
+            if old_segments[i].kind != SegmentKind::Text {
+                let seg = &old_segments[i];
+                col += segment_width(seg);
+                utf16_cursor += seg.text.encode_utf16().count() as i32;
+                new_segments.push(seg.clone());
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < old_segments.len() && old_segments[i].kind == SegmentKind::Text {
+                i += 1;
+            }
+            let run = &old_segments[run_start..i];
+            let joined: String = run.iter().map(|s| s.text.as_str()).collect();
+            if !joined.contains('[') || !joined.contains(']') {
+                for seg in run {
+                    col += segment_width(seg);
+                    utf16_cursor += seg.text.encode_utf16().count() as i32;
+                    new_segments.push(seg.clone());
+                }
+                continue;
+            }
+            let pieces = split_button(&joined);
+            if pieces.len() == 1 && !pieces[0].can_select {
+                for seg in run {
+                    col += segment_width(seg);
+                    utf16_cursor += seg.text.encode_utf16().count() as i32;
+                    new_segments.push(seg.clone());
+                }
+                continue;
+            }
+            let mut seg_idx = 0usize;
+            let mut seg_char_start = 0usize;
+            let mut seg_chars: Vec<char> = run[0].text.chars().collect();
+            let mut piece_char_start = 0usize;
+            for piece in pieces {
+                let piece_chars = piece.text.chars().count();
+                let p_start = piece_char_start;
+                let p_end = p_start + piece_chars;
+                piece_char_start = p_end;
+                if piece_chars == 0 {
+                    continue;
+                }
+                if piece.can_select {
+                    while seg_idx < run.len() && seg_char_start + seg_chars.len() <= p_start {
+                        seg_char_start += seg_chars.len();
+                        seg_idx += 1;
+                        if seg_idx < run.len() {
+                            seg_chars = run[seg_idx].text.chars().collect();
+                        }
+                    }
+                    let style_src = if seg_idx < run.len() {
+                        &run[seg_idx]
+                    } else {
+                        run.last().expect("run is non-empty")
+                    };
+                    let generation = self.stamp_button_generation();
+                    let mut seg = style_src.clone();
+                    seg.text = piece.text.clone();
+                    seg.kind = SegmentKind::Button;
+                    let start_col = col;
+                    col += segment_width(&seg);
+                    let text_start = utf16_cursor;
+                    utf16_cursor += piece.text.encode_utf16().count() as i32;
+                    let text_end = utf16_cursor;
+                    new_segments.push(seg);
+                    new_auto_buttons.push(ConsoleButton {
+                        start_col,
+                        end_col: col,
+                        value: ButtonValue::Int(piece.input),
+                        origin: OptionOrigin::AutoText,
+                        label: piece.text.trim().to_string(),
+                        generation,
+                        group_id: -1,
+                        color_rgb: Some(style_src.fore_color),
+                        text_start,
+                        text_end,
+                    });
+                } else {
+                    let mut cur = p_start;
+                    while cur < p_end {
+                        while seg_idx < run.len() && seg_char_start + seg_chars.len() <= cur {
+                            seg_char_start += seg_chars.len();
+                            seg_idx += 1;
+                            if seg_idx < run.len() {
+                                seg_chars = run[seg_idx].text.chars().collect();
+                            }
+                        }
+                        if seg_idx >= run.len() {
+                            break;
+                        }
+                        let seg_end = seg_char_start + seg_chars.len();
+                        let take_end = p_end.min(seg_end);
+                        let local_start = cur - seg_char_start;
+                        let local_end = take_end - seg_char_start;
+                        let chunk: String = seg_chars[local_start..local_end].iter().collect();
+                        let mut seg = run[seg_idx].clone();
+                        seg.text = chunk;
+                        col += segment_width(&seg);
+                        utf16_cursor += seg.text.encode_utf16().count() as i32;
+                        new_segments.push(seg);
+                        cur = take_end;
+                    }
+                }
+            }
+        }
+        line.segments = new_segments;
+        if !new_auto_buttons.is_empty() {
+            line.buttons.extend(new_auto_buttons);
+            line.buttons.sort_by_key(|b| (b.text_start.max(0), b.start_col));
+        }
+    }
+
     fn push_line(&mut self, mut line: ConsoleDisplayLine) {
+        self.split_auto_buttons(&mut line);
         self.serial += 1;
         line.serial = self.serial;
         // 每条入队显示行都是逻辑行首排：Kotlin 渲染层（ConsoleLogSync.submit）按
@@ -773,3 +915,44 @@ mod w28_l2_wiring_tests {
         assert_eq!(sink.frame_snapshot().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod auto_button_tests {
+    use super::*;
+
+    #[test]
+    fn inline_bracket_options_become_current_generation_buttons() {
+        let mut sink = LineBufferConsole::new(120, 100);
+        sink.print_line("[0]采用 [1]不采纳 [2]素质变动说明");
+        sink.publish_frame_now();
+        let snap = sink.frame_snapshot();
+        assert_eq!(snap.len(), 1);
+        let line = &snap[0];
+        let vals: Vec<Option<i64>> = line.buttons.iter().map(|b| b.value.as_i64()).collect();
+        assert_eq!(vals, vec![Some(0), Some(1), Some(2)]);
+        assert!(line.segments.iter().all(|s| s.kind != SegmentKind::Text));
+        assert!(line.buttons.iter().all(|b| b.origin == OptionOrigin::AutoText));
+    }
+
+    #[test]
+    fn single_bracket_line_keeps_whitespace_form() {
+        let mut sink = LineBufferConsole::new(120, 100);
+        sink.print_line("[ 61] 魔法DLC(如果要选择种族,建议先行开启)");
+        sink.publish_frame_now();
+        let snap = sink.frame_snapshot();
+        let line = &snap[0];
+        assert_eq!(line.buttons.len(), 1);
+        assert_eq!(line.buttons[0].value.as_i64(), Some(61));
+        assert_eq!(sink.text_of(line), "[ 61] 魔法DLC(如果要选择种族,建议先行开启)");
+    }
+
+    #[test]
+    fn plain_text_line_has_no_auto_buttons() {
+        let mut sink = LineBufferConsole::new(120, 100);
+        sink.print_line("普通文本 [abc] 不是数字按钮");
+        sink.publish_frame_now();
+        let snap = sink.frame_snapshot();
+        assert!(snap[0].buttons.is_empty());
+    }
+}
+

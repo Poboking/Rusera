@@ -377,9 +377,11 @@ impl HostConsole {
     }
 
     /// 输入等待入口推进按钮世代（`new_button_generation`）。
-    pub fn advance_button_generation(&mut self, int_branch: bool) {
+    /// `script_line` 为本次等待点的语句身份（每次输入等待必须互异，`-1` 会让
+    /// “本页没有新按钮”时无法前移 `last_generation`，旧页按钮残留在可点集合里）。
+    pub fn advance_button_generation(&mut self, int_branch: bool, script_line: i64) {
         self.sink
-            .new_button_generation(GenerationInput::new(-1, int_branch));
+            .new_button_generation(GenerationInput::new(script_line, int_branch));
     }
 
     /// 最近一次 HTML_PRINT 投影（可见文本 / 按钮 / 图片 / 对齐）。

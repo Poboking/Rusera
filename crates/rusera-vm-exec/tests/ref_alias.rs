@@ -314,6 +314,81 @@ fn split_into_ref_formal_uses_bound_array_capacity() {
     );
 }
 
+#[test]
+fn split_into_ref_formal_writes_caller_local_array_without_callee_frame_oob() {
+    // 真实链路复现（GET_REF_VARNAME → SPLIT_F）：调用方实参是**帧内动态 STR 私有数组**
+    // VAR_COMPONENTS[0..2]（LocalStr 0..1），callee 的 REF 形参 _LIST 只占 base 槽 1 格。
+    // SPLIT 写第 2 段时旧实现发 `LocalStr(base+1)`，越出 callee 帧报
+    // `str variable index out of range`；必须经 RefAlias 目标 offset=1 写回调用方 LocalStr(1)。
+    let mut b = ProgramBuilder::new();
+    b.globals(0, 0);
+
+    let sname = b.push_string("VAR_COMPONENTS");
+    let e = b.add_expr(EXPR_REF_ARG, sname, 0);
+    let spec = b.add_call_arg_spec(CallArgSpec { expr: e, present: true });
+    b.add_stmt(
+        OP_CALL_TYPED,
+        Site::CallTyped {
+            callee: 1,
+            spec_start: spec,
+            spec_len: 1,
+            dst: 4,
+            ret_str: false,
+        },
+    );
+
+    let l0 = b.var_expr(VarRef::LocalStr(0));
+    let c0 = b.str_const("CSTR");
+    let chk0 = b.binary(EXPR_EQ, l0, c0);
+    let l1 = b.var_expr(VarRef::LocalStr(1));
+    let c1 = b.str_const("FIRSTTIME");
+    let chk1 = b.binary(EXPR_EQ, l1, c1);
+    let all = b.binary(EXPR_AND, chk0, chk1);
+    b.add_stmt(OP_RETURN, Site::Return { expr: all });
+
+    let target = b.str_const("CSTR:FIRSTTIME");
+    let sep = b.str_const(":");
+    let dst = VarRef::LocalStr(0);
+    let rec = b.add_split_rec(SplitRec {
+        target,
+        split: sep,
+        num_kind: 0xFF,
+        num_index: 0,
+        dst_kind: dst.kind(),
+        dst_index: dst.index(),
+        cap: u32::MAX,
+    });
+    b.add_stmt(OP_SPLIT, Site::Split { rec });
+    let z = b.int_const(0);
+    b.add_stmt(OP_RETURN, Site::Return { expr: z });
+
+    let mut m_main = meta("MAIN", 0, 2);
+    m_main.local_int = 6;
+    m_main.local_str = 3;
+    let mut m_callee = meta("SPLIT_F", 2, 4);
+    m_callee.local_int = 4;
+    m_callee.local_str = 1;
+    b.add_func(m_main);
+    b.add_func(m_callee);
+    b.set_func_params(1, vec![ref_str_param(0)]);
+    b.set_func_param_defaults(1, vec![None]);
+
+    let mut t = NamedVarTable::new(0, 0, 0);
+    t.insert_private(0, "VAR_COMPONENTS", named(VAR_LOCAL_STR, 0, 2, 1, true));
+    t.insert_private(1, "_LIST", named(VAR_LOCAL_STR, 0, 1, 1, true));
+    b.set_named_vars(t);
+
+    let mut exec = KernelExec::new(b.finish().expect("valid image"), ExecConfig::default());
+    let out = exec
+        .call_function("MAIN", 1000, 0)
+        .expect("split into ref formal backed by caller local array");
+    assert_eq!(
+        return_int(&out),
+        1,
+        "SPLIT 写 REF 形参必须逐段写穿到调用方 LocalStr 数组，不得越出 callee 形参帧"
+    );
+}
+
 /// 构造 MAIN 调 CALLEE(SEED) 的最小程序：CALLEE 把 REF 形参 LocalInt(112) 写 42。
 /// `scalar_formal` 决定形参声明为裸 REF（C# Dimension==0，宽松通道）还是静态数组 REF
 /// （Dimension>0，标量实参必须 RequireArray）；`caller_array` 决定调用方实参是标量还是数组。

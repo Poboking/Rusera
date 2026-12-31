@@ -1746,15 +1746,20 @@ impl<S: FlatStmtSource> Session<S> {
         if let Some(begin) = self.kernel.take_begin_request() {
             return self.handle_begin_request(begin, self.clock_ms);
         }
+        // LOADDATA 成功（Process.cs:1860-1861）：脚本已清帧终止，改由读档三态泵继续。
+        if self.kernel.take_load_data_request() {
+            return self.handle_load_data_handoff(self.clock_ms);
+        }
         match ext {
             ExtendedYield::AwaitingInput { executed } => {
                 self.total_executed += executed;
                 self.host_input_await = false;
                 let spec = self.kernel.wait_spec().cloned().unwrap_or(WaitSpec::AnyKey);
                 let int_branch = matches!(spec, WaitSpec::Number { .. });
+                let wait_line = self.wait_gen as i64;
                 self.host_mut()
                     .console_mut()
-                    .advance_button_generation(int_branch);
+                    .advance_button_generation(int_branch, wait_line);
                 if !self.wait_machine.is_waiting() {
                     self.wait_machine.enter(spec.to_wait_state(), self.clock_ms);
                     self.wait_entered_ms = self.clock_ms;

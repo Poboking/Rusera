@@ -26,6 +26,7 @@ use rusera_vm_exec::{
 use rusera_vm_ports::save::SavePort;
 
 use super::{Session, SessionEvent, SessionState, TickReport, WaitKind};
+use crate::SessionError;
 
 /// W28-L4 r8：BeginFlow 跨 tick 显式重建描述（owned，无 kernel/事件引用，避免自引用）。
 ///
@@ -609,9 +610,10 @@ impl<S: FlatStmtSource> Session<S> {
             self.wait_machine.cancel();
             self.inputs.clear();
             self.host_input_await = true;
+            let wait_line = self.wait_gen as i64;
             self.host_mut()
                 .console_mut()
-                .advance_button_generation(true);
+                .advance_button_generation(true, wait_line);
             self.set_wait(Some(WaitKind::Input));
             self.set_state(SessionState::WaitInput);
             self.begin_resume = drive.resume;
@@ -682,6 +684,28 @@ impl<S: FlatStmtSource> Session<S> {
     /// 三态泵不构造跨 tick resume：同步快乐路径/缺脚本由外层落 Title；SYSTEM_LOADEND/EVENTLOAD
     /// 脚本内 WAIT_INPUT 的跨 tick 恢复描述待链 A 完整接线（见交付 TODO）。
     fn drive_load_data_callbacks(&mut self, now_ms: u64) -> BeginFlowDrive {
+        self.drive_load_data_callbacks_steps(now_ms, 3)
+    }
+
+    /// 游戏内脚本 `LOADDATA` 成功后的读档交接（Process.cs:1860-1861）：
+    /// 清函数栈由 exec 的 `Action::LoadData` 完成，本方法驱动
+    /// `LoadDataDataLoaded → SYSTEM_LOADEND → EVENTLOAD → SHOW_SHOP → Shop_WaitInput`。
+    /// 真实游戏 SHOW_SHOP 正常 RETURN 后还需再走一拍 `step_shop_show` 落宿主等待，
+    /// 故上界放宽到 32 步；任何 AwaitInput/Blocked/Failed/内核挂起会提前停泵。
+    pub(crate) fn handle_load_data_handoff(&mut self, now_ms: u64) -> Result<TickReport, SessionError> {
+        self.clock_ms = now_ms;
+        self.inputs.clear();
+        self.wait_machine.cancel();
+        self.set_wait(None);
+        self.fault = None;
+        self.begin_resume = None;
+        self.host_input_await = false;
+        self.host_ports.take_begin_input();
+        let drive = self.drive_load_data_callbacks_steps(now_ms, 32);
+        self.apply_begin_drive(drive)
+    }
+
+    fn drive_load_data_callbacks_steps(&mut self, now_ms: u64, max_steps: usize) -> BeginFlowDrive {
         let mut calls = KernelBeginCalls::new(&mut self.kernel, now_ms);
         calls.set_budget(self.options.max_instructions);
         let auto_save_offset = self.options.local_utc_offset_seconds;
@@ -700,7 +724,7 @@ impl<S: FlatStmtSource> Session<S> {
         // 与 exec 三态测试（w25_l1_begin_flow.rs:2423-2439）同构，is_begun=false 使 end_auto_save
         // 走终态分支而非 Continue 空转。
         flow.enter_state(SystemStateCode::LoadDataDataLoaded);
-        let (terminal, steps, state) = run_begin_pump(&mut flow, 3);
+        let (terminal, steps, state) = run_begin_pump(&mut flow, max_steps);
         let last_outcome = flow.calls().last_outcome();
         let calls_snapshot = flow.calls().snapshot();
         let kernel_wait = flow.calls().is_awaiting();

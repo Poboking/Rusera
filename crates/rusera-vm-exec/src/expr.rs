@@ -1411,7 +1411,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
             for i in 0..call.arg_len {
                 let e = self.image().call_arg(call.arg_start + i);
                 if e == NO_EXPR {
-                    return Err(self.exec_error(ExecErrorKind::ArgumentCount, "omitted argument in call expression"));
+                    // 惰性求值位（`&&` 右位等）保留的显式空参：原版 Arguments[i] == null
+                    // 跳过写入该形参槽（保留默认值/调用方现有值），不能判定为参数缺失错误。
+                    bindings.push(crate::call::ArgBinding::Omitted);
+                    continue;
                 }
                 if e >= self.image().expr_count() {
                     return Err(self.exec_error(ExecErrorKind::InvalidOperand, "expr index out of range"));

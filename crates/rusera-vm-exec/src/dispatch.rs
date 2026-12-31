@@ -44,6 +44,9 @@ pub(crate) enum Action {
         restart: bool,
         force: bool,
     },
+    /// LOADDATA 成功后按原版 Process.cs:1860-1861 清函数栈并交还宿主进入
+    /// LoadData_DataLoaded 三态（SYSTEM_LOADEND/EVENTLOAD/SHOW_SHOP）。
+    LoadData,
 }
 
 pub(crate) type Handler<S> = fn(&mut KernelExec<S>, StmtIdx) -> Result<Action, ErbError>;
@@ -335,7 +338,23 @@ fn h_split<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<Acti
     };
     // B7：系统字符串数组（如内置 RESULTS）走 SysStr 记录，容量取 store 定义末维；
     // 其余帧/全局字符串槽沿用 str_slot_cap。
-    let cap = if r.cap == u32::MAX {
+    // W24-L1 后续：SPLIT 目标是 REF 形参锚点槽（如 SPLIT_F 的 `_LIST`）时，后续元素
+    // 不能按 callee 的 `LocalStr(base+i)` 逐槽写——形参帧内 span 只有 1 格，index>=1
+    // 会越出 callee 帧（str variable index out of range）。元素必须经该形参自己的
+    // RefAlias 目标按 offset 写穿到调用方数组，容量同样受 target_len 截断。
+    let dst_alias = match dst {
+        VarRef::LocalStr(b) => e
+            .frames
+            .last()
+            .copied()
+            .and_then(|f| e.ref_alias_exact(&f, b, true)),
+        _ => None,
+    };
+    let alias_base_off = match (dst, dst_alias) {
+        (VarRef::LocalStr(b), Some(a)) => b.saturating_sub(a.slot) as usize,
+        _ => 0,
+    };
+    let mut cap = if r.cap == u32::MAX {
         match dst {
             VarRef::SysStr(rec) => e.try_sys_str_slot_cap(rec)? as usize,
             _ => e.str_slot_cap(dst) as usize,
@@ -343,8 +362,16 @@ fn h_split<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<Acti
     } else {
         r.cap as usize
     };
+    if let Some(a) = dst_alias {
+        cap = cap.min((a.target_len as usize).saturating_sub(alias_base_off));
+    }
     let n = parts.len().min(cap);
     for i in 0..n {
+        if let Some(a) = dst_alias {
+            let off = (alias_base_off + i) as u32;
+            e.ref_write_str(a.target, off, parts[i].clone())?;
+            continue;
+        }
         match dst {
             VarRef::LocalStr(b) => {
                 let slot = VarRef::LocalStr(b.wrapping_add(i as u32));
@@ -1206,23 +1233,21 @@ fn h_custom_drawline<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> R
     let Value::Str(s) = v else {
         return Err(e.exec_error(ExecErrorKind::SiteMismatch, "CUSTOMDRAWLINE expects string"));
     };
-    let units = s.units();
-    let Some(&last) = units.last() else {
+    let unit_text = s.to_string();
+    if unit_text.is_empty() {
         return Err(e.code_error("DRAWLINE 的参数字符串不能为空"));
-    };
-    let cell_w: usize = if last < 0x80 { 1 } else { 2 };
-    // 对齐 Kotlin `printCustomBar`：按真实控制台列宽重复画线串，而不是写死 199。
+    }
+    // 对齐 Kotlin `LineBufferConsoleSink.printCustomBar` → `barString`：
+    // 把**整串**重复到控制台列宽再裁尾，而不是按末字符格宽重复整串。
+    // 尤其 `DRAWLINE` 经系统伪变量 `DRAWLINESTR`（已是整行横线）降到本槽，
+    // 若再按宽度重复会把整行横线复制 `clientWidth` 份，炸成成百上千行。
     let width_cells = e
         .host()
         .map(|host| host.console().client_width_cells())
         .filter(|&w| w > 0)
-        .map(|w| w as usize)
-        .unwrap_or(DRAWLINE_CELLS);
-    let count = width_cells / cell_w;
-    let mut out = Vec::with_capacity(units.len() * count);
-    for _ in 0..count {
-        out.extend_from_slice(units);
-    }
+        .unwrap_or(DRAWLINE_CELLS as i32);
+    let bar = rusera_vm_host::host_logic::console_layout::bar_string(&unit_text, width_cells);
+    let out: Vec<u16> = bar.encode_utf16().collect();
     e.emit_units(out, true)?;
     e.counters.prints += 1;
     Ok(Action::Next)

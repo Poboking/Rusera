@@ -52,7 +52,9 @@ pub(crate) fn h_load_data<S: FlatStmtSource>(
     };
     let slot = e.eval_int(slot)?;
     e.load_data(slot)?;
-    Ok(Action::Next)
+    // Process.cs:1860-1861：装载成功后 ClearFunctionList() + SystemState=LoadData_DataLoaded，
+    // 当前脚本必须终止并由宿主泵读档三态，不能继续执行读档菜单后续语句。
+    Ok(Action::LoadData)
 }
 
 /// SAVEGAME / LOADGAME / SAVELOADGAME（无参菜单态；`save` 选存/读）。

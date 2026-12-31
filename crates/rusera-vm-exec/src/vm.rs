@@ -460,6 +460,9 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     pub(crate) input_any_value: bool,
     /// BEGIN / FORCE_BEGIN 请求的入口标签（执行被中止，由 session 消费）。
     pub(crate) begin_request: Option<ErbStr>,
+    /// LOADDATA 成功后的读档交接位（Process.cs:1860-1861 ClearFunctionList +
+    /// LoadData_DataLoaded；run_ext 清帧后置位，由 session 驱动读档三态）。
+    pub(crate) load_data_request: bool,
     /// W27-L5：QUIT 家族退出请求（run_ext 消费 Action::Quit 后写入；session/FFI 经
     /// [`KernelExec::take_quit_request`] 取走，镜像 begin_request 通道）。
     pub(crate) quit_request: Option<crate::system_statements::QuitRequest>,
@@ -553,6 +556,7 @@ enum StepEffect {
     AwaitTime { until_ms: u64 },
     Begin { name: ErbStr },
     Quit { restart: bool, force: bool },
+    LoadData,
 }
 
 impl<S: FlatStmtSource> KernelExec<S> {
@@ -617,6 +621,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             wait_default_str: ErbStr::empty(),
             input_any_value: false,
             begin_request: None,
+            load_data_request: false,
             quit_request: None,
             mes_skip: false,
             w27_train: TrainEventLog::default(),
@@ -1256,6 +1261,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
     /// 取走待处理的 BEGIN 入口标签（`BEGIN FIRST` 等）。
     pub fn take_begin_request(&mut self) -> Option<ErbStr> {
         self.begin_request.take()
+    }
+
+    /// 取走 LOADDATA 成功的读档交接位（进程级清帧后的 LoadData_DataLoaded 信号）。
+    pub fn take_load_data_request(&mut self) -> bool {
+        std::mem::take(&mut self.load_data_request)
     }
 
     /// 只读窥视待处理 BEGIN 标签（BeginFlow 端口 `pending_begin` 用；不消费）。
@@ -2509,6 +2519,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             crate::dispatch::Action::Quit { restart, force } => {
                 Ok(StepEffect::Quit { restart, force })
             }
+            crate::dispatch::Action::LoadData => Ok(StepEffect::LoadData),
         }
     }
 
@@ -2627,6 +2638,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     return Err(self.exec_error(
                         ExecErrorKind::UnsupportedStatement,
                         "quit inside expression call unsupported",
+                    ));
+                }
+                Ok(StepEffect::LoadData) => {
+                    // LOADDATA 需清空整条函数栈交还宿主；表达式调用无法安全展开返回值。
+                    return Err(self.exec_error(
+                        ExecErrorKind::UnsupportedStatement,
+                        "loaddata inside expression call unsupported",
                     ));
                 }
                 Ok(StepEffect::AwaitInput)
@@ -2768,6 +2786,26 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         self.counters.statements += 1;
                         self.quit_request =
                             Some(crate::system_statements::QuitRequest { restart, force });
+                        self.release_frames();
+                        self.frames.clear();
+                        self.phase = Phase::Returned;
+                        return Ok(ExtendedYield::Yield(StepOutcome {
+                            kind: YieldKind::Returned {
+                                has_value: false,
+                                int: 0,
+                            },
+                            executed,
+                            console_seq: self.next_seq,
+                        }));
+                    }
+                    StepEffect::LoadData => {
+                        // Process.cs:1860-1861：LoadFrom 成功后 ClearFunctionList() +
+                        // SystemState=LoadData_DataLoaded。清函数栈与待处理 BEGIN，交还宿主
+                        // 由 BeginFlow 推进 SYSTEM_LOADEND → EVENTLOAD → SHOW_SHOP。
+                        executed += 1;
+                        self.counters.statements += 1;
+                        self.begin_request = None;
+                        self.load_data_request = true;
                         self.release_frames();
                         self.frames.clear();
                         self.phase = Phase::Returned;
