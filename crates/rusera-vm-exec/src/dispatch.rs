@@ -1191,7 +1191,7 @@ fn h_setcolor<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<A
     Ok(Action::Next)
 }
 
-/// 默认可绘宽（半角格）：199 来自桌面 golden 的 `DRAWLINESTR "-"×199` 约定。
+/// 无宿主宽度时的默认可绘宽（半角格）：199 来自桌面 golden 的 `DRAWLINESTR "-"×199` 约定。
 const DRAWLINE_CELLS: usize = 199;
 
 
@@ -1211,7 +1211,14 @@ fn h_custom_drawline<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> R
         return Err(e.code_error("DRAWLINE 的参数字符串不能为空"));
     };
     let cell_w: usize = if last < 0x80 { 1 } else { 2 };
-    let count = DRAWLINE_CELLS / cell_w;
+    // 对齐 Kotlin `printCustomBar`：按真实控制台列宽重复画线串，而不是写死 199。
+    let width_cells = e
+        .host()
+        .map(|host| host.console().client_width_cells())
+        .filter(|&w| w > 0)
+        .map(|w| w as usize)
+        .unwrap_or(DRAWLINE_CELLS);
+    let count = width_cells / cell_w;
     let mut out = Vec::with_capacity(units.len() * count);
     for _ in 0..count {
         out.extend_from_slice(units);
@@ -1403,14 +1410,13 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
             return Ok(Action::Next);
         }
         // option!=0（Kotlin `printHtml(text, toPrintBuffer=true)`，
-        // `LineBufferConsoleSink.kt:2855-2862`）：整段挂入当前 pending 显示行，不 flush、
-        // 不按 `<br>` 切行，与前后 PRINT/PRINTBUTTON 合流。按钮随段落 sink 命中表。
+        // `LineBufferConsoleSink.kt:2855-2862`）：整段原始 HTML 挂入当前 pending 显示行，不 flush、
+        // 不按 `<br>` 切行，与前后 PRINT/PRINTBUTTON 合流；保留 `<div xpos>` 等布局给渲染层。
         if let Some(host) = e.host_mut() {
             host.console_mut().begin_html_print();
-            host.console_mut().project_html_line(&html);
+            host.console_mut().project_html_line_raw(&html);
         }
-        let visible = rusera_vm_host::host_logic::console_text::html_visible_text(&html);
-        e.emit_text(ErbStr::from_str(&visible), false)?;
+        e.emit_text(ErbStr::from_str(&html), false)?;
     } else {
         // option==0（`LineBufferConsoleSink.kt:2863-2887`）：先 flush 尚未闭合的 pending
         // 文本（flushPending(force=false)），再把 HTML 按 `<br>`/裸 LF 切成逐条显示行，
@@ -1431,14 +1437,21 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
             }
             for raw in split_html_display_lines(units) {
                 let raw_str = html_text_from_units(&raw);
-                let visible = match e.host_mut() {
-                    Some(host) => host.console_mut().project_html_line(&raw_str).visible,
-                    None => rusera_vm_host::host_logic::console_text::html_visible_text(&raw_str),
-                };
-                if visible.is_empty() {
+                if raw_str.is_empty() {
                     e.emit_bare_newline()?;
+                    continue;
+                }
+                if let Some(host) = e.host_mut() {
+                    host.console_mut().project_html_line_raw(&raw_str);
+                    e.emit_text(ErbStr::from_str(&raw_str), true)?;
                 } else {
-                    e.emit_text(ErbStr::from_str(&visible), true)?;
+                    let visible =
+                        rusera_vm_host::host_logic::console_text::html_visible_text(&raw_str);
+                    if visible.is_empty() {
+                        e.emit_bare_newline()?;
+                    } else {
+                        e.emit_text(ErbStr::from_str(&visible), true)?;
+                    }
                 }
             }
         }

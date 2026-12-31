@@ -1751,6 +1751,10 @@ impl<S: FlatStmtSource> Session<S> {
                 self.total_executed += executed;
                 self.host_input_await = false;
                 let spec = self.kernel.wait_spec().cloned().unwrap_or(WaitSpec::AnyKey);
+                let int_branch = matches!(spec, WaitSpec::Number { .. });
+                self.host_mut()
+                    .console_mut()
+                    .advance_button_generation(int_branch);
                 if !self.wait_machine.is_waiting() {
                     self.wait_machine.enter(spec.to_wait_state(), self.clock_ms);
                     self.wait_entered_ms = self.clock_ms;

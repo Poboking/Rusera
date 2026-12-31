@@ -48,7 +48,6 @@ pub struct LineBufferConsole {
     pending: Option<ConsoleDisplayLine>,
     serial: i64,
     generation: i64,
-    button_generation: i64,
     options: Vec<ConsoleOptionSnapshot>,
     wait: Option<ConsoleWaitRequest>,
     style: ConsoleStyleState,
@@ -466,6 +465,19 @@ impl LineBufferConsole {
             .push(seg);
     }
 
+    /// 追加一段原始 HTML 到当前 pending 行（HTML_PRINT 直行交给渲染层展平：
+    /// 保留 `<shape space>`/`<div xpos>`/`<p align>`/`<img>` 等布局信息）。
+    pub fn print_html(&mut self, raw: &str, align: LineAlign) {
+        self.frame_gate.note_write();
+        let seg = self.current_segment(raw.to_string(), SegmentKind::Html);
+        let line = self.pending.get_or_insert_with(|| ConsoleDisplayLine {
+            alignment: align,
+            ..ConsoleDisplayLine::default()
+        });
+        line.alignment = align;
+        line.segments.push(seg);
+    }
+
     /// 打印一行并换行（`printLine`）。
     pub fn print_line(&mut self, text: &str) {
         self.print(text);
@@ -489,6 +501,7 @@ impl LineBufferConsole {
     /// 打印一个按钮段（`bufferButton`，:4401）：段 + 行内半开区间按钮。
     pub fn print_button(&mut self, label: &str, value: ButtonValue) {
         self.frame_gate.note_write();
+        let generation = self.stamp_button_generation();
         let seg = self.current_segment(label.to_string(), SegmentKind::Button);
         let line = self
             .pending
@@ -503,14 +516,13 @@ impl LineBufferConsole {
         let text_end: i32 = text_start + label.encode_utf16().count() as i32;
         line.segments.push(seg);
         let end = line_width(line);
-        self.button_generation += 1;
         line.buttons.push(ConsoleButton {
             start_col: start,
             end_col: end,
             value,
             origin: crate::host_logic::console_options::OptionOrigin::Explicit,
             label: label.to_string(),
-            generation: self.button_generation,
+            generation,
             group_id: -1,
             color_rgb: self.style.fore,
             text_start,
@@ -528,17 +540,17 @@ impl LineBufferConsole {
     /// 前行偏移平移归渲染层（`mergeRows` 已有平移语义，此处不重复折算）。
     pub fn push_html_option(&mut self, opt: &HtmlOption) {
         self.frame_gate.note_write();
+        let generation = self.stamp_button_generation();
         let line = self
             .pending
             .get_or_insert_with(|| ConsoleDisplayLine::default());
-        self.button_generation += 1;
         line.buttons.push(ConsoleButton {
             start_col: opt.start_col,
             end_col: opt.end_col,
             value: opt.value.clone(),
             origin: OptionOrigin::Html,
             label: opt.label.clone(),
-            generation: self.button_generation,
+            generation,
             group_id: opt.group_id,
             color_rgb: opt.color_rgb,
             text_start: -1,
@@ -563,7 +575,13 @@ impl LineBufferConsole {
         self.frame_gate.note_write();
         if let Some(mut line) = self.pending.take() {
             line.is_line_end = true;
-            line.alignment = self.style.alignment;
+            let has_direct_html = line
+                .segments
+                .iter()
+                .any(|s| s.kind == SegmentKind::Html && !s.html_option);
+            if !has_direct_html {
+                line.alignment = self.style.alignment;
+            }
             self.push_line(line);
         }
     }
@@ -613,6 +631,11 @@ impl LineBufferConsole {
     fn push_line(&mut self, mut line: ConsoleDisplayLine) {
         self.serial += 1;
         line.serial = self.serial;
+        // 每条入队显示行都是逻辑行首排：Kotlin 渲染层（ConsoleLogSync.submit）按
+        // isLogicalLine 计数回撤旧尾部；缺省会误判成「折行续排」，导致整屏快照替换时
+        // 旧页尾永不回撤而逐回合堆叠（标题→模式选择→开局设定重复叠屏）。
+        // 宽度折行由渲染层 LineFolder 负责，并只在首排保留本标记。
+        line.is_logical_line = true;
         self.lines.push(line);
         self.trim();
         self.frame_dirty = true;

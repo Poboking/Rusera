@@ -475,9 +475,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 .unwrap_or_else(|| ErbStr::from_str(COMPAT_EMUERA_VERSION)),
             PseudoKind::WindowTitle => self.window_title.clone(),
             PseudoKind::MoneyLabel => ErbStr::from_str("$"),
-            // 可绘宽 = 199 半角格（对齐桌面 golden 环境 console_columns=199）。
-            // 配置 `DRAWLINESTR` 优先（GETCONFIG 表 + 宿主 ConfigPort 回调同源），
-            // 缺省回退 199 个半角 `"-"`；HTML_STRINGLEN(DRAWLINESTR)=199 / 像素 1791。
+            // 与 Kotlin `LineBufferConsoleSink.stBar = barString(unit, clientWidth)` 对齐：
+            // 缺省按当前真实控制台列宽生成横线；无宿主/未设宽度时回退 199 半角格。
             PseudoKind::DrawLineStr => {
                 let key = "DRAWLINESTR";
                 let from_map = self.config_map.get(key).cloned().or_else(|| {
@@ -503,7 +502,16 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 };
                 match configured {
                     Some(value) if !value.is_empty() => ErbStr::from_str(&value),
-                    _ => ErbStr::from_str(&"-".repeat(199)),
+                    _ => {
+                        let cells = self
+                            .host()
+                            .map(|host| host.console().client_width_cells())
+                            .filter(|&w| w > 0)
+                            .unwrap_or(199);
+                        ErbStr::from_str(&rusera_vm_host::host_logic::console_layout::bar_string(
+                            "-", cells,
+                        ))
+                    }
                 }
             }
             PseudoKind::DebugFile => self

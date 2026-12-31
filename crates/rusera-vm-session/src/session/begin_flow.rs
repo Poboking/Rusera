@@ -609,6 +609,9 @@ impl<S: FlatStmtSource> Session<S> {
             self.wait_machine.cancel();
             self.inputs.clear();
             self.host_input_await = true;
+            self.host_mut()
+                .console_mut()
+                .advance_button_generation(true);
             self.set_wait(Some(WaitKind::Input));
             self.set_state(SessionState::WaitInput);
             self.begin_resume = drive.resume;

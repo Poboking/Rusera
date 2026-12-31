@@ -739,11 +739,14 @@ impl<S: FlatStmtSource> KernelExec<S> {
             let e = self.exec_error(ExecErrorKind::Internal, "REF formal span out of frame bounds");
             return self.fail(e);
         }
-        // 裸 REF（Dimension==0）与动态占位形参按调用方实参实际长度绑别名（标量=1，数组=nv.len，
-        // 对应 C# allowElementRef / 动态数组运行期长度）；静态数组 REF（Dimension>0 且有正长度）
-        // 按形参声明长度。
+        // 裸 REF（Dimension==0）与动态占位形参在 callee 帧内只占其物理基槽（1 格），
+        // 实参数组长度只用于 `RefAlias.target_len` 的元素边界；别名区间若按实参长度扩张，
+        // 会覆盖 callee 帧后续普通局部槽（PLAY_GOMOKU 的 DRAW_GOMOKU_BOARD 中 BTN_ID 写穿
+        // 进调用方 BOARD），导致后续局部量读写被错误转发到 REF 目标。动态 REF 数组的元素访问
+        // 一律经 DynVar 记录 + ref_alias_exact 按 target_len 解析（lower_expr dynamic_ref 恒走
+        // dyn_vars），不依赖帧内扁平区间。静态数组 REF（Dimension>0 且有正长度）按形参声明长度。
         let span = if scalar_formal || dynamic_formal {
-            nv.len.max(1)
+            1
         } else {
             formal.len
         };

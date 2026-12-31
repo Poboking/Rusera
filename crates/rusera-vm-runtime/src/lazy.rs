@@ -547,7 +547,7 @@ impl LazyState {
             return Ok(());
         }
         let t0 = Instant::now();
-        let cp = image.checkpoint();
+        let cp = image.checkpoint_append();
         let deferred_len = deferred.len();
         let stmt_base = FlatStmtSource::stmt_count(image);
         match self.lower_body(fn_id, fi, ep, end_pc, stmt_base, image, deferred) {
@@ -565,7 +565,7 @@ impl LazyState {
                 Ok(())
             }
             Err(pe) => {
-                image.rollback(&cp);
+                image.rollback_append(&cp);
                 deferred.truncate(deferred_len);
                 let what = format!(
                     "function `{}` failed to lower: {}",

@@ -2725,6 +2725,108 @@ impl FlatImage {
         FlatImageCheckpoint { tables: self.tables.clone() }
     }
 
+    /// 懒降级轻量检查点（仅记录各追加表长度；lower_body 只追加并向新语句槽写元数据）。
+    /// 供 `LazyState::ensure` 热路径使用，避免每降级一个函数就深克隆整张镜像表。
+    pub fn checkpoint_append(&self) -> FlatImageAppendCheckpoint {
+        FlatImageAppendCheckpoint {
+            funcs: self.funcs.len(),
+            ops: self.ops.len(),
+            sites: self.sites.len(),
+            exprs: self.exprs.len(),
+            expr_consts: self.expr_consts.len(),
+            expr_str_ids: self.expr_str_ids.len(),
+            forms: self.forms.len(),
+            pieces: self.pieces.len(),
+            expr_pool: self.expr_pool.len(),
+            strings: self.strings.len(),
+            call_exprs: self.call_exprs.len(),
+            call_args: self.call_args.len(),
+            global_int_init: self.global_int_init.len(),
+            global_str_init: self.global_str_init.len(),
+            global_real_init: self.global_real_init.len(),
+            global_static_int_reset_slots: self.global_static_int_reset_slots.len(),
+            global_static_int_reset_defaults: self.global_static_int_reset_defaults.len(),
+            global_static_str_reset_slots: self.global_static_str_reset_slots.len(),
+            global_static_str_reset_defaults: self.global_static_str_reset_defaults.len(),
+            savevar_names: self.savevar_names.len(),
+            func_params: self.func_params.len(),
+            func_param_defaults: self.func_param_defaults.len(),
+            func_local_int_init: self.func_local_int_init.len(),
+            func_local_str_init: self.func_local_str_init.len(),
+            func_local_float: self.func_local_float.len(),
+            stmt_pcs: self.stmt_pcs.len(),
+            private_int_init: self.private_int_init.len(),
+            private_str_init: self.private_str_init.len(),
+            private_const_locals: self.private_const_locals.len(),
+            global_const: self.global_const.len(),
+            split_recs: self.split_recs.len(),
+            set_array_recs: self.set_array_recs.len(),
+            set_array_vals: self.set_array_vals.len(),
+            for_recs: self.for_recs.len(),
+            switch_cases: self.switch_cases.len(),
+            call_arg_specs: self.call_arg_specs.len(),
+            w21l4_args: self.w21l4_args.len(),
+            w21l4_num_dst: self.w21l4_num_dst.len(),
+            wait_specs: self.wait_specs.len(),
+            form_expr_pieces: self.form_expr_pieces.len(),
+            dyn_vars: self.dyn_vars.len(),
+            dyn_var_args: self.dyn_var_args.len(),
+            dyn_var_dims: self.dyn_var_dims.len(),
+            varset_recs: self.varset_recs.len(),
+            stmt_source_lines: self.stmt_source_lines.len(),
+        }
+    }
+
+    /// `checkpoint_append` 对应回滚：截掉降级期间追加的表尾，并丢弃新语句槽的数据节。
+    pub fn rollback_append(&mut self, cp: &FlatImageAppendCheckpoint) {
+        self.funcs.truncate(cp.funcs);
+        self.ops.truncate(cp.ops);
+        self.sites.truncate(cp.sites);
+        self.exprs.truncate(cp.exprs);
+        self.expr_consts.truncate(cp.expr_consts);
+        self.expr_str_ids.truncate(cp.expr_str_ids);
+        self.forms.truncate(cp.forms);
+        self.pieces.truncate(cp.pieces);
+        self.expr_pool.truncate(cp.expr_pool);
+        self.strings.truncate(cp.strings);
+        self.call_exprs.truncate(cp.call_exprs);
+        self.call_args.truncate(cp.call_args);
+        self.global_int_init.truncate(cp.global_int_init);
+        self.global_str_init.truncate(cp.global_str_init);
+        self.global_real_init.truncate(cp.global_real_init);
+        self.global_static_int_reset_slots.truncate(cp.global_static_int_reset_slots);
+        self.global_static_int_reset_defaults.truncate(cp.global_static_int_reset_defaults);
+        self.global_static_str_reset_slots.truncate(cp.global_static_str_reset_slots);
+        self.global_static_str_reset_defaults.truncate(cp.global_static_str_reset_defaults);
+        self.savevar_names.truncate(cp.savevar_names);
+        self.func_params.truncate(cp.func_params);
+        self.func_param_defaults.truncate(cp.func_param_defaults);
+        self.func_local_int_init.truncate(cp.func_local_int_init);
+        self.func_local_str_init.truncate(cp.func_local_str_init);
+        self.func_local_float.truncate(cp.func_local_float);
+        self.stmt_pcs.truncate(cp.stmt_pcs);
+        self.private_int_init.truncate(cp.private_int_init);
+        self.private_str_init.truncate(cp.private_str_init);
+        self.private_const_locals.truncate(cp.private_const_locals);
+        self.global_const.truncate(cp.global_const);
+        self.split_recs.truncate(cp.split_recs);
+        self.set_array_recs.truncate(cp.set_array_recs);
+        self.set_array_vals.truncate(cp.set_array_vals);
+        self.for_recs.truncate(cp.for_recs);
+        self.switch_cases.truncate(cp.switch_cases);
+        self.call_arg_specs.truncate(cp.call_arg_specs);
+        self.w21l4_args.truncate(cp.w21l4_args);
+        self.w21l4_num_dst.truncate(cp.w21l4_num_dst);
+        self.wait_specs.truncate(cp.wait_specs);
+        self.form_expr_pieces.truncate(cp.form_expr_pieces);
+        self.dyn_vars.truncate(cp.dyn_vars);
+        self.dyn_var_args.truncate(cp.dyn_var_args);
+        self.dyn_var_dims.truncate(cp.dyn_var_dims);
+        self.varset_recs.truncate(cp.varset_recs);
+        self.stmt_source_lines.truncate(cp.stmt_source_lines);
+        self.data_sections.split_off(&(cp.ops as u32));
+    }
+
     /// 懒降级回滚：整张共享表恢复，并从恢复后的 funcs 重建精确名字索引。
     pub fn rollback(&mut self, cp: &FlatImageCheckpoint) {
         self.tables.clone_from(&cp.tables);
@@ -2741,6 +2843,24 @@ impl FlatImage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlatImageCheckpoint {
     tables: ImageTables,
+}
+
+/// 追加式检查点（`LazyState::ensure` 热路径）：只记各表长度，降级失败时截回。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatImageAppendCheckpoint {
+    funcs: usize, ops: usize, sites: usize, exprs: usize, expr_consts: usize,
+    expr_str_ids: usize, forms: usize, pieces: usize, expr_pool: usize, strings: usize,
+    call_exprs: usize, call_args: usize, global_int_init: usize, global_str_init: usize,
+    global_real_init: usize, global_static_int_reset_slots: usize,
+    global_static_int_reset_defaults: usize, global_static_str_reset_slots: usize,
+    global_static_str_reset_defaults: usize, savevar_names: usize, func_params: usize,
+    func_param_defaults: usize, func_local_int_init: usize, func_local_str_init: usize,
+    func_local_float: usize, stmt_pcs: usize, private_int_init: usize,
+    private_str_init: usize, private_const_locals: usize, global_const: usize,
+    split_recs: usize, set_array_recs: usize, set_array_vals: usize, for_recs: usize,
+    switch_cases: usize, call_arg_specs: usize, w21l4_args: usize, w21l4_num_dst: usize,
+    wait_specs: usize, form_expr_pieces: usize, dyn_vars: usize, dyn_var_args: usize,
+    dyn_var_dims: usize, varset_recs: usize, stmt_source_lines: usize,
 }
 
 /// 懒降级钩子错误：某个函数体在 `prepare_function` 时无法降级（erbc 层 pc + 原因）。
