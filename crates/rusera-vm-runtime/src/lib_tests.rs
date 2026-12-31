@@ -28,7 +28,7 @@ fn function_index_is_case_insensitive_and_keeps_first_declaration() {
         functions: vec![fi("ReadMe"), fi("MAIN"), fi("readme"), fi("Beta")],
         entry_function: 1,
         global_slots: 0,
-        code: Vec::new(),
+        code: Vec::new().into(),
         lines: None,
         call_args: Vec::new(),
     };
@@ -131,7 +131,7 @@ fn program_with_private_ref(name: &str, index: i64) -> Program<'static> {
         }],
         entry_function: 0,
         global_slots: 0,
-        code: vec![Inst::new(29, 0, 0, -1)],
+        code: vec![Inst::new(29, 0, 0, -1)].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -476,7 +476,7 @@ fn savevar_program(arg: ArgBody) -> Program<'static> {
         }],
         entry_function: 0,
         global_slots: 0,
-        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)],
+        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -589,7 +589,7 @@ fn chara_op_program(name: &str, arg: ArgBody) -> Program<'static> {
         }],
         entry_function: 0,
         global_slots: 0,
-        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)],
+        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -949,7 +949,7 @@ fn call_flags_program(flags: u32) -> Program<'static> {
             Inst::new(23, -1, 0, 0),
             Inst::new(3, 0, 0, -1),
             Inst::new(201, 0, 0, 0),
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -1091,7 +1091,7 @@ fn print_sentinel_program_with_local(
         }],
         entry_function: 0,
         global_slots: 0,
-        code: vec![Inst::new(29, 0, 0, 0)],
+        code: vec![Inst::new(29, 0, 0, 0)].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -1174,7 +1174,7 @@ fn a3_program(
         }],
         entry_function: 0,
         global_slots: 0,
-        code,
+        code: code.into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -1534,7 +1534,7 @@ fn raw_print_wait_ret_encode_roundtrip_lowers_to_wait_input() {
             Inst::new(26, 0, 1, 0),  // PRINT "P"（b&1=换行）
             Inst::new(151, 0, 0, 0), // WAIT（零参，无语句池直降）
             Inst::new(23, -1, 0, 0), // _RET NONE
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     };
@@ -1570,7 +1570,7 @@ fn raw_zero_arg_interactive_opcodes_lower_without_stmt_pool() {
             }],
             entry_function: 0,
             global_slots: 0,
-            code: vec![Inst::new(op as i32, 0, 0, 0), Inst::new(23, -1, 0, 0)],
+            code: vec![Inst::new(op as i32, 0, 0, 0), Inst::new(23, -1, 0, 0)].into(),
             lines: None,
             call_args: Vec::new(),
         };
@@ -1722,7 +1722,7 @@ fn a2_flag_program(index: i64, value: i64) -> Program<'static> {
             Inst::new(27, 0, 0, -1),  // _EVAL_INT root 0 → 临时槽 0
             Inst::new(24, 0, 1, -1),  // _PRINTV 槽 0，换行
             Inst::new(23, -1, 0, -1), // _RET NONE
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -1904,7 +1904,7 @@ fn a2_system_variable_str_assign_uses_string_constant() {
         }],
         entry_function: 0,
         global_slots: 0,
-        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)],
+        code: vec![Inst::new(29, 0, 0, -1), Inst::new(23, -1, 0, -1)].into(),
         lines: None,
         call_args: Vec::new(),
     };
@@ -2054,7 +2054,7 @@ fn a3_method_int_lowers_to_result_assign_and_runs() {
             Inst::new(27, 0, 0, -1),  // _EVAL_INT root 0（RESULT）→ 临时槽 0
             Inst::new(24, 0, 1, -1),  // _PRINTV 槽 0，换行
             Inst::new(23, -1, 0, -1), // _RET NONE
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     };
@@ -2535,7 +2535,7 @@ fn authoritative_owner_binds_same_name_siblings_independently_without_body_refs(
         ],
         entry_function: 0,
         global_slots: 0,
-        code: Vec::new(),
+        code: Vec::new().into(),
         lines: None,
         call_args: Vec::new(),
     };
@@ -2812,7 +2812,7 @@ fn lazy_failing_callee_program() -> Program<'static> {
             Inst::new(19, 2, 0, -1),
             Inst::new(23, -1, 0, 0),
             Inst::new(23, -1, 0, 0),
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -2931,7 +2931,7 @@ fn ref_call_program() -> Program<'static> {
             Inst::new(23, 1, 0, -1),  // MAIN _RET 临时槽1
             Inst::new(29, 1, 0, -1),  // CALLEE stmt1：R[0]=42
             Inst::new(23, -1, 0, -1), // CALLEE _RET NONE
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -3115,7 +3115,7 @@ fn named_value_call_program() -> Program<'static> {
             Inst::new(23, 1, 0, -1),  // _RET temp1
             Inst::new(29, 1, 0, -1),  // CALLEE stmt1：P[0]=42（只写自己的值形参）
             Inst::new(23, -1, 0, -1), // CALLEE _RET NONE
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }

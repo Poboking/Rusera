@@ -244,6 +244,10 @@ impl RuntimeBoot {
         let adapted =
             AdaptedImage::from_shell_owned(&image, decoded_prog, global_plan.clone(), mapped_pool)
                 .map_err(RuntimeBootError::Adapt)?;
+        // 解码与适配结束后 erbc 只读映射的主要访问已完成：立即让内核回收 clean file-backed
+        // 驻留页（映射保持有效，后续按需缺页回读）。这一步把启动期 touched 的 200+ MB 文件页
+        // 从 PSS 中释放，但不改变任何零拷贝视图/语义。
+        image.advise_raw_dontneed();
         Ok(Self {
             erbc_dir: Some(erbc_dir),
             erbc_file: Some(erbc_path.to_path_buf()),

@@ -260,7 +260,7 @@ mod tests {
             functions: fns,
             entry_function: 0,
             global_slots: 0,
-            code,
+            code: code.into(),
             lines: None,
             call_args: vec![],
         }

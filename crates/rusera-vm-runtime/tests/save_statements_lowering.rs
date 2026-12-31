@@ -75,7 +75,7 @@ fn save_io_statements_lower_without_deferred_gap() {
     let mut owners = BTreeSet::new();
     let mut found: BTreeSet<String> = BTreeSet::new();
     for (pc, ins) in prog.code.iter().enumerate() {
-        if !(29..=197).contains(&ins.op) {
+        let op = ins.op; if !(29..=197).contains(&op) {
             continue;
         }
         let si = ins.a as usize;

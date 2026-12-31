@@ -38,7 +38,7 @@ fn memory_main() -> Program<'static> {
         code: vec![
             Inst::new(26, 0, 1, 0),  // 26 = PRINT strings[0]，b bit0 = 换行
             Inst::new(23, -1, 0, 0), // 23 = _RET（a=-1 → 返回 0）
-        ],
+        ].into(),
         lines: None,
         call_args: vec![],
     }
@@ -130,7 +130,7 @@ fn memory_wait_main() -> Program<'static> {
             Inst::new(29, 0, 0, -1), // 语句标记 → lower_stmt(0) = WAIT
             Inst::new(26, 1, 1, 0),  // PRINT strings[1]
             Inst::new(23, -1, 0, 0), // _RET
-        ],
+        ].into(),
         lines: None,
         call_args: vec![],
     }

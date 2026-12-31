@@ -2616,6 +2616,8 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
+ "libc",
+ "memmap2",
 ]
 
 [[package]]

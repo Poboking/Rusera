@@ -86,30 +86,32 @@ fn main() {
     println!("--- entry first {show} instructions ---");
     for pc in start..(start + show).min(end) {
         let ins = &prog.code[pc];
-        let desc = if (29..=197).contains(&ins.op) {
+        let (iop, ia, ib, ic) = (ins.op, ins.a, ins.b, ins.c);
+        let desc = if (29..=197).contains(&iop) {
             format!(
                 "{} [stmt#{} tag={}]",
-                stmt_name(ins.a),
-                ins.a,
-                stmts.stmts[ins.a as usize].tag
+                stmt_name(ia),
+                ia,
+                stmts.stmts[ia as usize].tag
             )
         } else {
-            op_name(ins.op).to_string()
+            op_name(iop).to_string()
         };
-        println!("pc{pc}: a={} b={} c={} -> {}", ins.a, ins.b, ins.c, desc);
+        println!("pc{pc}: a={} b={} c={} -> {}", ia, ib, ic, desc);
     }
 
     // W18-L4 诊断：`--dump-pc N` 打印指令+语句体/参数；`--find-var A,B` 扫两表达式池定位 VarRef 行列。
     if let Some(pc_s) = flag(&args, "--dump-pc") {
         let pc: usize = pc_s.parse().expect("--dump-pc");
         let ins = &prog.code[pc];
+        let (dop, da, db, dc) = (ins.op, ins.a, ins.b, ins.c);
         println!(
             "DUMP pc={pc} a={} b={} c={} op={}({})",
-            ins.a,
-            ins.b,
-            ins.c,
-            ins.op,
-            op_name(ins.op)
+            da,
+            db,
+            dc,
+            dop,
+            op_name(dop)
         );
         // 定位 pc 所属函数（entry_pc 升序，end=下一函数 entry）。
         let mut owner = None;
@@ -125,8 +127,8 @@ fn main() {
             }
         }
         println!("  owner_fn={owner:?}");
-        if (29..=197).contains(&ins.op) {
-            let si = ins.a as usize;
+        if (29..=197).contains(&dop) {
+            let si = da as usize;
             let st = &stmts.stmts[si];
             println!(
                 "  stmt[{si}] tag={} line={} raw={} code={} name={}",
@@ -134,7 +136,7 @@ fn main() {
                 st.line,
                 st.raw,
                 st.code,
-                stmt_name(ins.a)
+                stmt_name(da)
             );
             println!("  body={:?}", st.body);
             println!("  arg={:?}", st.arg);
@@ -187,13 +189,14 @@ fn main() {
     };
     for pc in scan_range {
         let ins = &prog.code[pc];
+        let (iop, ia) = (ins.op, ins.a);
         total += 1;
-        if (29..=197).contains(&ins.op) {
-            let name = stmt_name(ins.a);
+        if (29..=197).contains(&iop) {
+            let name = stmt_name(ia);
             *opcount.entry(format!("STMT:{name}")).or_default() += 1;
             *stmtcount.entry(name).or_default() += 1;
         } else {
-            *opcount.entry(op_name(ins.op).to_string()).or_default() += 1;
+            *opcount.entry(op_name(iop).to_string()).or_default() += 1;
         }
     }
     println!("--- total instructions {total} ---");

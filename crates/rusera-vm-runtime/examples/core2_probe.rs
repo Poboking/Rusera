@@ -34,9 +34,10 @@ fn main() {
             for off in 0usize..8 {
                 let p = pc + off;
                 if let Some(inst) = prog.code.get(p) {
+                    let (iop, ia, ib, ic) = (inst.op, inst.a, inst.b, inst.c);
                     println!(
                         "pc{p} op={} a={} b={} c={}",
-                        inst.op, inst.a, inst.b, inst.c
+                        iop, ia, ib, ic
                     );
                 }
             }
@@ -83,8 +84,9 @@ fn main() {
             let hi: usize = hi.parse().unwrap();
             for p in lo..hi.min(prog.code.len()) {
                 let inst = &prog.code[p];
-                if (29..=197).contains(&inst.op) {
-                    let st = spool.stmts.get(inst.a as usize);
+                let (iop, ia) = (inst.op, inst.a);
+                if (29..=197).contains(&iop) {
+                    let st = spool.stmts.get(ia as usize);
                     let name = st
                         .and_then(|s| spool.strings.get(s.code as usize))
                         .map(String::as_str)
@@ -115,10 +117,10 @@ fn main() {
                                 .unwrap_or_else(|| "arg=None".to_string());
                             println!(
                                 "pc{p} op={} a={} stmt{} `{name}` tag={} body={:?} {arg}",
-                                inst.op, inst.a, inst.a, s.tag, s.body
+                                iop, ia, ia, s.tag, s.body
                             );
                         }
-                        None => println!("pc{p} op={} a={} <no stmt>", inst.op, inst.a),
+                        None => println!("pc{p} op={} a={} <no stmt>", iop, ia),
                     }
                 }
             }
@@ -132,8 +134,9 @@ fn main() {
             let mut stmt_use: BTreeMap<i32, usize> = BTreeMap::new();
             for p in lo..hi.min(prog.code.len()) {
                 let inst = &prog.code[p];
-                if (29..=197).contains(&inst.op) {
-                    *stmt_use.entry(inst.a).or_insert(0) += 1;
+                let (iop, ia) = (inst.op, inst.a);
+                if (29..=197).contains(&iop) {
+                    *stmt_use.entry(ia).or_insert(0) += 1;
                 }
             }
             for (idx, cnt) in &stmt_use {

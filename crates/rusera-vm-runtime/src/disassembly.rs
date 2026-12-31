@@ -338,7 +338,7 @@ mod tests {
             functions: Vec::new(),
             entry_function: 0,
             global_slots: 0,
-            code: vec![rusera_vm_ir::program::Inst::new(imm as i32, -1, 0, 0)],
+            code: vec![rusera_vm_ir::program::Inst::new(imm as i32, -1, 0, 0)].into(),
             lines: None,
             call_args: Vec::new(),
         };

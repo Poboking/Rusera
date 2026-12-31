@@ -229,9 +229,10 @@ pub(crate) fn verify_against_image<'a>(
     }
     for (i, (a, b)) in img_code.iter().zip(prog.code.iter()).enumerate() {
         if a.op != b.op || a.a != b.a || a.b != b.b || a.c != b.c {
+            let (aop, aa, ab, ac) = (a.op, a.a, a.b, a.c);
+            let (bop, ba, bb, bc) = (b.op, b.a, b.b, b.c);
             return Err(AdapterError::ImageMismatch(format!(
-                "code[{i}] image=({},{},{},{}) program=({},{},{},{})",
-                a.op, a.a, a.b, a.c, b.op, b.a, b.b, b.c
+                "code[{i}] image=({aop},{aa},{ab},{ac}) program=({bop},{ba},{bb},{bc})"
             )));
         }
     }

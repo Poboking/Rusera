@@ -98,8 +98,9 @@ fn deskplay_real_erbc_passes_private_gate_and_records_first_gap() {
         assert!(dir.join(name).is_file(), "missing real artifact {name}");
     }
     let pc3 = &prog.code[3];
-    assert_eq!(pc3.op, 121);
-    assert_eq!(pc3.a, 0);
+    let pc3_op = pc3.op; let pc3_a = pc3.a;
+    assert_eq!(pc3_op, 121);
+    assert_eq!(pc3_a, 0);
     let stmt0 = &prog.stmts.as_ref().expect("statement pool").stmts[0];
     assert_eq!(stmt0.tag, 4);
     let _ = fs::metadata(dir.join("program.erbc")).expect("stat program.erbc");

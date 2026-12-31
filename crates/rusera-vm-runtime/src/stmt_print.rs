@@ -537,7 +537,7 @@ mod tests {
             }],
             entry_function: 0,
             global_slots: 0,
-            code: vec![Inst::new(29, 0, 0, -1)],
+            code: vec![Inst::new(29, 0, 0, -1)].into(),
             lines: None,
             call_args: Vec::new(),
         }

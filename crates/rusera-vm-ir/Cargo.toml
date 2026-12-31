@@ -17,3 +17,9 @@ bytemuck = { workspace = true }
 # [W24-L3] stmt.idx 记录区 CRC32 校验走硬件加速（与自定义表驱动 crc32 同 ISO-HDLC 多项式，
 # 结果逐位一致；crc32fast 已在 workspace lock 内、MIT/Apache-2.0、无新传递依赖）。
 crc32fast = "1.5"
+# 只读 mmap 承载 428 MB program.erbc / 67 MB program.meta：文件页直接映射为只读文件页，
+# 不计入匿名 Native Heap，也不需要在 open 时整份读入堆（启动更快、可被内核回收）。
+memmap2 = "0.9"
+# 启动完成后对只读映射页做 MADV_DONTNEED，让内核立即回收已映射的 erbc 文件页驻留
+# （映射本身保持有效，后续访问透明缺页回读；显著降低待机 PSS）。
+libc = "0.2"

@@ -81,7 +81,7 @@ fn no_fields_lower_without_deferred_gap() {
 
     for (pc, ins) in prog.code.iter().enumerate() {
         // 语句 marker（op 29..=197，ins.a = 语句下标）。
-        if (29..=197).contains(&ins.op) {
+        let op = ins.op; if (29..=197).contains(&op) {
             let si = ins.a as usize;
             if let Some(st) = stmts.stmts.get(si) {
                 if let Some(name) = stmts.strings.get(st.code as usize) {

@@ -110,7 +110,7 @@ fn transaction_program(code: [Inst; 3]) -> Program<'static> {
         }],
         entry_function: 0,
         global_slots: 0,
-        code: code.to_vec(),
+        code: code.to_vec().into(),
         lines: None,
         call_args: Vec::new(),
     }

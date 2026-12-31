@@ -406,7 +406,7 @@ mod tests {
             functions: fns,
             entry_function: 0,
             global_slots: 0,
-            code,
+            code: code.into(),
             lines: None,
             call_args: vec![],
         }
@@ -607,7 +607,8 @@ mod tests {
             .iter()
             .find(|i| i.op == 22)
             .expect("写回 _CALL");
-        assert_eq!(out_call.a, helper_abs);
+        let out_call_a = out_call.a;
+        assert_eq!(out_call_a, helper_abs);
     }
 
     #[test]

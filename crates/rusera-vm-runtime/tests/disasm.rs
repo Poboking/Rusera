@@ -26,7 +26,7 @@ fn sample_program() -> Program<'static> {
             Inst::new(19, 1, 0, 0), // pc1 _JUMP a=1 -> pc3
             Inst::new(1, 0, 0, 0),  // pc2 _HALT
             Inst::new(1, 0, 0, 0),  // pc3 _HALT
-        ],
+        ].into(),
         lines: None,
         call_args: Vec::new(),
     }
@@ -52,7 +52,7 @@ fn jump_targets_labels_and_func_header() {
 fn call_prints_argc_and_flag_suffixes() {
     let mut p = sample_program();
     // a=99 函数表缺失 -> `#99`；b = argc=2 | strret(bit28) | jump(bit30) | try(bit31)。
-    p.code = vec![Inst::new(22, 99, (0xD000_0000u32 | 2) as i32, 0)];
+    p.code = vec![Inst::new(22, 99, (0xD000_0000u32 | 2) as i32, 0)].into();
     let out = disassemble(&p);
     assert!(
         out.contains("_CALL #99, 2, R0, strret, jump, try"),
@@ -69,7 +69,8 @@ fn set_str_escapes_and_ret_none() {
         Inst::new(2, 0, 0, 0),   // _SET_INT R0, 42
         Inst::new(3, 0, 0, 0),   // _SET_STR R0, "a\"b\n"
         Inst::new(23, -1, 0, 0), // _RET none
-    ];
+    ]
+    .into();
     let out = disassemble(&p);
     assert!(out.contains("_SET_INT R0, 42"), "set-int: {out}");
     assert!(out.contains("_SET_STR R0, \"a\\\"b\\n\""), "set-str: {out}");

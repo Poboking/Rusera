@@ -138,18 +138,25 @@ impl CodeView {
     }
 }
 
-/// `program.erbc` 的一次性私有对齐快照。
+/// `program.erbc` 的只读对齐视图。
 ///
-/// 用 `Box<[u64]>` 承载原始字节：比 `Vec<u8>` 多保证 8 字节对齐，因此段 5 的 `Inst`
-/// 零拷贝视图可由 bytemuck 安全建立，不需要再复制 86 MB 指令或做裸指针转换。读取经
-/// 安全 `Read::read_exact`，文件中途缩短返回 `LoadError::io(UnexpectedEof, ...)`；返回后
-/// 不再持有文件句柄，外部截断/替换/删除不会使这份内存失效。
-pub(crate) struct AlignedBytes {
-    words: Box<[u64]>,
-    len: usize,
+/// 生产路径直接只读 mmap 文件：428 MB 容器本体是**文件页（clean file-backed）**，既不计入
+/// 匿名 Native Heap，也不必在 open 时整份读入并复制进堆；未触达的段（如 205 万条语句记录）
+/// 按需缺页，启动显著更快且可被内核回收。映射页天然 4 KiB 对齐，段 5 的 `Inst` 仍可经
+/// bytemuck 安全建立零拷贝视图。
+///
+/// 空文件或平台不支持 mmap 时退回带 8 字节对齐的堆快照（`Box<[u64]>`）。erbc 三件套位于
+/// 应用私有只读资产目录，安装完成后运行期不再改写（更新走整目录替换）；若在会话中途被外部
+/// 进程强行截断，映射访问可能触发 SIGBUS，这属于被破坏的安装态，不在正常支持路径内。
+pub(crate) enum AlignedBytes {
+    Mapped(memmap2::Mmap),
+    Heap { words: Box<[u64]>, len: usize },
 }
 
 impl AlignedBytes {
+    // 全局 deny(unsafe_code) 的经审计例外（与 program.rs 的段 5/6 整块拷贝同类）：
+    // 仅此处只读 mmap 调用需要 unsafe；SAFETY 说明见函数体内。
+    #[allow(unsafe_code)]
     fn read_from(path: &Path) -> Result<Self, LoadError> {
         let mut file = fs::File::open(path)
             .map_err(|e| LoadError::io(e.kind(), format!("{}: {e}", path.display())))?;
@@ -169,6 +176,15 @@ impl AlignedBytes {
                 format!("{}: 文件长度 {len} 超过 Rust 缓冲上限", path.display()),
             ));
         }
+        if len > 0 {
+            // SAFETY: 仅只读映射应用私有、运行期不可变的 erbc 资产；映射生命周期内文件内容
+            // 不被本进程改写（见类型注释）。mmap 失败时才回退堆读取，旧行为兜底。
+            if let Ok(map) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+                if map.len() == len {
+                    return Ok(Self::Mapped(map));
+                }
+            }
+        }
         let word_count = len.checked_add(7).map(|n| n / 8).ok_or_else(|| {
             LoadError::io(
                 std::io::ErrorKind::InvalidData,
@@ -177,14 +193,42 @@ impl AlignedBytes {
         })?;
         let mut words = vec![0u64; word_count].into_boxed_slice();
         let bytes = bytemuck::cast_slice_mut::<u64, u8>(&mut words);
-        file.read_exact(&mut bytes[..len])
-            .map_err(|e| LoadError::io(e.kind(), format!("{}: {e}", path.display())))?;
-        Ok(Self { words, len })
+        if len > 0 {
+            file.read_exact(&mut bytes[..len])
+                .map_err(|e| LoadError::io(e.kind(), format!("{}: {e}", path.display())))?;
+        }
+        Ok(Self::Heap { words, len })
     }
 
     #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        &bytemuck::cast_slice::<u64, u8>(&self.words)[..self.len]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(map) => &map[..],
+            Self::Heap { words, len } => &bytemuck::cast_slice::<u64, u8>(words)[..*len],
+        }
+    }
+
+    /// 提示内核回收该只读映射当前的物理页驻留（`MADV_DONTNEED`）。
+    ///
+    /// 只读文件映射的内容不丢：映射仍有效，后续访问会从文件透明缺页恢复。用于启动/解码
+    /// 完成后释放 erbc 的 clean file-backed 驻留页，降低待机内存占用，同时保留零拷贝视图。
+    /// 堆回退形态是匿名内存，没有等价的无损回收语义，直接空操作。
+    #[allow(unsafe_code)]
+    pub(crate) fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        if let Self::Mapped(map) = self {
+            if !map.is_empty() {
+                // SAFETY: map 是活的只读文件映射，指针/长度来自该映射本身；MADV_DONTNEED 对
+                // 文件映射仅丢弃页表驻留，不改写文件内容，之后按正常缺页路径重新装入。
+                unsafe {
+                    let _ = libc::madvise(
+                        map.as_ptr() as *mut libc::c_void,
+                        map.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -665,6 +709,12 @@ impl ProgramImage {
         self.raw.as_bytes()
     }
 
+    /// 启动解码/适配完成后回收 erbc 只读映射页的物理驻留（见 `AlignedBytes::advise_dontneed`）。
+    /// 映射仍被 `raw`/`InstCode`/`MappedStmtPool` 共享持有，随后按需访问透明缺页，不改变语义。
+    pub fn advise_raw_dontneed(&self) {
+        self.raw.advise_dontneed();
+    }
+
     /// decoded 只读视图：对 [`Self::raw_bytes`] 整份执行 `program::decode`。
     ///
     /// 返回的 `Program<'_>` 借自 `&self.raw`（生命周期 ≤ `&self`，无自引用）；每次调用
@@ -790,7 +840,7 @@ impl ProgramImage {
     /// 运行期惰性壳 `Program`：保留表达式节点池/根表/函数表/指令流等轻量结构，
     /// 不常驻 `stmts` 记录与局部串表 `strings`（由 `mapped_stmt_pool()` 按需供给）。
     pub fn decoded_lazy_shell(&self) -> Result<crate::program::Program<'_>, LoadError> {
-        program::decode_lazy_shell(self.raw.as_bytes(), Some(&self.stmt_idx))
+        crate::program::decode_lazy_shell_shared(&self.raw, Some(&self.stmt_idx))
             .map_err(LoadError::Format)
     }
 

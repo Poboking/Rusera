@@ -31,7 +31,7 @@ fn w22_l3_into_owned_clones_borrowed_cows_and_preserves_pools() {
             }],
             entry_function: 0,
             global_slots: 4,
-            code: Vec::new(),
+            code: Vec::new().into(),
             lines: None,
             call_args: Vec::new(),
         };

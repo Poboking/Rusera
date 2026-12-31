@@ -27,6 +27,10 @@ use crate::java_unicode_upper::uppercase_str;
 use crate::stmtidx::VerifiedStmtIdx;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// 每条指令占 4 个 32 位字（`Instruction.kt:68`，ADR-004 定长）。
 pub const WORDS: usize = 4;
@@ -59,7 +63,7 @@ pub const CALLARG_IS_FLOAT: u8 = 0x04;
 /// `#[repr(C)]`：段 5 在容器里就是逐条 `4×i32` 小端定长记录，与结构体布局逐位一致，
 /// 因而可从映像对齐私有快照安全零拷贝借出（见 `ProgramImage::code`）。字段序即磁盘序，
 /// 带上 repr 后这一点不再依赖编译器默认布局。
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Inst {
     pub op: i32,
@@ -92,19 +96,19 @@ pub(crate) fn validate_stmt_refs(code: &[Inst], stmts: Option<&StmtPool>) -> Res
 /// 同一引用闸按显式池长度执行（壳模式只带声明 count，尚未物化 StmtPool）。
 pub(crate) fn validate_stmt_refs_len(code: &[Inst], pool_len: usize) -> Result<(), String> {
     for (pc, inst) in code.iter().enumerate() {
-        if !(STMT_OPCODE_MIN..=STMT_OPCODE_MAX).contains(&inst.op) {
+        let op = inst.op;
+        let a = inst.a;
+        if !(STMT_OPCODE_MIN..=STMT_OPCODE_MAX).contains(&op) {
             continue;
         }
         if pool_len == 0 {
             return Err(format!(
-                "pc {pc} 语句指令 op={} 指向空语句池（段 3 未带记录）",
-                inst.op
+                "pc {pc} 语句指令 op={op} 指向空语句池（段 3 未带记录）"
             ));
         }
-        if inst.a < 0 || inst.a as usize >= pool_len {
+        if a < 0 || a as usize >= pool_len {
             return Err(format!(
-                "pc {pc} 语句指令 op={} 的语句池下标 a={} 越界（池共 {pool_len} 条）",
-                inst.op, inst.a
+                "pc {pc} 语句指令 op={op} 的语句池下标 a={a} 越界（池共 {pool_len} 条）"
             ));
         }
     }
@@ -935,6 +939,144 @@ fn arg_body_matches_tag(tag: u8, body: &ArgBody) -> bool {
 /// （`&'a [u8]` 每片独立），只需让各分片的串切片继续指到对应分片字节，`Program<'a>`
 /// 与 `encode` 的接口形状不变。段 2/3 表达式/语句池保持 owned `String`（其节点值
 /// 经 `ExprArena`/`CodeBuilder` 去重复用，借用化会牵动前端构建器，不在本批）。
+/// 段 5 指令流（566 万条、90 MB）的存储形态：owned `Vec<Inst>` 或直接借用只读 mmap 的
+/// `AlignedBytes` 零拷贝视图。`Inst` 是 `repr(C, packed)`（align 1），因此容器段 5 数据区
+/// 即使相对页首未对齐（本语料偏移 mod 4 = 1）也能安全以 `&[Inst]` 访问；`Deref<Target=[Inst]>`
+/// 保持与 `Vec<Inst>` 相同的读取面，仅测试/构建器的显式可变操作才物化为 owned（copy-on-write）。
+pub struct InstCode {
+    inner: InstCodeInner,
+}
+
+enum InstCodeInner {
+    Owned(Vec<Inst>),
+    Shared {
+        raw: Arc<crate::image::AlignedBytes>,
+        byte_off: usize,
+        len: usize,
+    },
+}
+
+impl InstCode {
+    pub(crate) fn shared(
+        raw: Arc<crate::image::AlignedBytes>,
+        byte_off: usize,
+        len: usize,
+    ) -> Option<Self> {
+        let bytes_len = len.checked_mul(std::mem::size_of::<Inst>())?;
+        let end = byte_off.checked_add(bytes_len)?;
+        let slice = raw.get(byte_off..end)?;
+        bytemuck::try_cast_slice::<u8, Inst>(slice).ok()?;
+        Some(Self {
+            inner: InstCodeInner::Shared { raw, byte_off, len },
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Inst] {
+        match &self.inner {
+            InstCodeInner::Owned(v) => v.as_slice(),
+            InstCodeInner::Shared { raw, byte_off, len } => {
+                let bytes_len = len * std::mem::size_of::<Inst>();
+                let bytes = &raw[*byte_off..*byte_off + bytes_len];
+                bytemuck::cast_slice::<u8, Inst>(bytes)
+            }
+        }
+    }
+
+    fn make_owned_vec(&mut self) -> &mut Vec<Inst> {
+        if matches!(self.inner, InstCodeInner::Shared { .. }) {
+            let copy = self.as_slice().to_vec();
+            self.inner = InstCodeInner::Owned(copy);
+        }
+        match &mut self.inner {
+            InstCodeInner::Owned(v) => v,
+            InstCodeInner::Shared { .. } => unreachable!(),
+        }
+    }
+
+    pub fn push(&mut self, value: Inst) {
+        self.make_owned_vec().push(value);
+    }
+
+    pub fn insert(&mut self, index: usize, value: Inst) {
+        self.make_owned_vec().insert(index, value);
+    }
+}
+
+impl From<Vec<Inst>> for InstCode {
+    fn from(v: Vec<Inst>) -> Self {
+        Self { inner: InstCodeInner::Owned(v) }
+    }
+}
+
+impl Default for InstCode {
+    fn default() -> Self {
+        Self { inner: InstCodeInner::Owned(Vec::new()) }
+    }
+}
+
+impl Clone for InstCode {
+    fn clone(&self) -> Self {
+        match &self.inner {
+            InstCodeInner::Owned(v) => Self { inner: InstCodeInner::Owned(v.clone()) },
+            InstCodeInner::Shared { raw, byte_off, len } => Self {
+                inner: InstCodeInner::Shared {
+                    raw: Arc::clone(raw),
+                    byte_off: *byte_off,
+                    len: *len,
+                },
+            },
+        }
+    }
+}
+
+impl fmt::Debug for InstCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for InstCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InstCode {}
+
+impl PartialEq<Vec<Inst>> for InstCode {
+    fn eq(&self, other: &Vec<Inst>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<InstCode> for Vec<Inst> {
+    fn eq(&self, other: &InstCode) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Deref for InstCode {
+    type Target = [Inst];
+    fn deref(&self) -> &[Inst] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for InstCode {
+    fn deref_mut(&mut self) -> &mut [Inst] {
+        self.make_owned_vec().as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a InstCode {
+    type Item = &'a Inst;
+    type IntoIter = std::slice::Iter<'a, Inst>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program<'a> {
     pub version: u16,
@@ -947,7 +1089,7 @@ pub struct Program<'a> {
     pub functions: Vec<FuncInfo<'a>>,
     pub entry_function: u32,
     pub global_slots: u32,
-    pub code: Vec<Inst>,
+    pub code: InstCode,
     /// `None` = 容器不带行表（`FLAG_HAS_LINES` 为 0）。
     pub lines: Option<Vec<i32>>,
     pub call_args: Vec<CallSite<'a>>,
@@ -1235,7 +1377,7 @@ fn decode_inner<'a>(
     stmt_idx: Option<&VerifiedStmtIdx>,
     run_validate: bool,
 ) -> Result<Program<'a>, String> {
-    decode_inner_impl(bytes, stmt_idx, run_validate, false)
+    decode_inner_impl(bytes, stmt_idx, run_validate, false, None)
 }
 
 /// 运行期惰性壳解码：完整解码段 2/段 3 的**表达式节点区与根表**并做节点结构校验，
@@ -1246,7 +1388,15 @@ pub fn decode_lazy_shell<'a>(
     bytes: &'a [u8],
     stmt_idx: Option<&VerifiedStmtIdx>,
 ) -> Result<Program<'a>, String> {
-    decode_inner_impl(bytes, stmt_idx, true, true)
+    decode_inner_impl(bytes, stmt_idx, true, true, None)
+}
+
+/// 同 [`decode_lazy_shell`]，但段 5 指令流直接共享只读 mmap 快照（零拷贝，不复制 90 MB）。
+pub(crate) fn decode_lazy_shell_shared<'a>(
+    raw: &'a Arc<crate::image::AlignedBytes>,
+    stmt_idx: Option<&VerifiedStmtIdx>,
+) -> Result<Program<'a>, String> {
+    decode_inner_impl(raw.as_bytes(), stmt_idx, true, true, Some(raw))
 }
 
 fn decode_inner_impl<'a>(
@@ -1254,6 +1404,7 @@ fn decode_inner_impl<'a>(
     stmt_idx: Option<&VerifiedStmtIdx>,
     run_validate: bool,
     shell: bool,
+    shared_raw: Option<&Arc<crate::image::AlignedBytes>>,
 ) -> Result<Program<'a>, String> {
     let header = container::parse(bytes).map_err(|e| container::message_of(&e))?;
     let section_count = header.section_count as usize;
@@ -1307,7 +1458,17 @@ fn decode_inner_impl<'a>(
         .ok_or("容器缺段 4（函数表）：v1/v2 都必需")?;
     let (mut functions, entry_function, global_slots) = read_functions(func_body)?;
     let code_body = body(container::SECTION_CODE)?.ok_or("容器缺段 5（指令流）")?;
-    let code = read_code(code_body)?;
+    let code: InstCode = match shared_raw {
+        Some(raw) => {
+            let count = code_shape(code_body)?;
+            let off = code_body.as_ptr() as usize - bytes.as_ptr() as usize;
+            match InstCode::shared(Arc::clone(raw), off, count) {
+                Some(view) => view,
+                None => read_code(code_body)?.into(),
+            }
+        }
+        None => read_code(code_body)?.into(),
+    };
     let lines = match body(container::SECTION_LINES)? {
         Some(b) => Some(read_lines(b)?),
         None => None,
@@ -1976,7 +2137,7 @@ impl CodeBuilder {
             functions: self.functions,
             entry_function,
             global_slots: self.global_slots.max(0) as u32,
-            code: self.code,
+            code: self.code.into(),
             lines: Some(self.lines),
             call_args,
         })
@@ -3954,7 +4115,7 @@ fn read_functions<'a>(body: &'a [u8]) -> Result<(Vec<FuncInfo<'a>>, u32, u32), S
     Ok((out, entry, global_slots))
 }
 
-fn read_code(body: &[u8]) -> Result<Vec<Inst>, String> {
+fn code_shape(body: &[u8]) -> Result<usize, String> {
     let mut c = Cur::new(body);
     let count = c.u32()? as usize;
     let words = count
@@ -3963,6 +4124,13 @@ fn read_code(body: &[u8]) -> Result<Vec<Inst>, String> {
     if body.len() != 4 + words * 4 {
         return Err(format!("段 5 长度 {} ≠ 4 + {count}×16", body.len()));
     }
+    Ok(count)
+}
+
+fn read_code(body: &[u8]) -> Result<Vec<Inst>, String> {
+    let count = code_shape(body)?;
+    let mut c = Cur::new(body);
+    let _ = c.u32()?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(Inst::new(
@@ -4319,7 +4487,7 @@ mod tests {
     fn builder_emit_patch_and_lines() {
         let p = sample_program();
         assert_eq!(p.code.len(), 2);
-        assert_eq!(p.code[1].a, 1, "patch 要落到 _CALL 的 a 槽");
+        let a = p.code[1].a; assert_eq!(a, 1, "patch 要落到 _CALL 的 a 槽");
         assert_eq!(p.lines.as_ref().unwrap(), &vec![-1, 12]);
         assert_eq!(p.functions[0].slot_count, 4, "set_function_slots 只抬不降");
         assert_eq!(p.functions[0].labels, vec![("$LOOP".into(), 1)]);

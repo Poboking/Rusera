@@ -61,11 +61,12 @@ fn main() {
             if ins.op == 22 && ins.a == idx as i32 {
                 total += 1;
                 if total <= 12 {
+                    let (ia, ib, ic) = (ins.a, ins.b, ins.c);
                     println!(
                         "callsite pc{pc}: a={} b={} c={} call_args={:?}",
-                        ins.a,
-                        ins.b,
-                        ins.c,
+                        ia,
+                        ib,
+                        ic,
                         prog.call_args
                             .iter()
                             .filter(|c| c.pc == pc as u32)
