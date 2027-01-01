@@ -597,6 +597,8 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
 
 /// 解释循环内联热派发：命中 4 个最高频 op 时就地完成，返回 `Ok(true)` 表示已处理并提交 pc；
 /// `Ok(false)` 交给通用 `dispatch_step`（保证 CALL/RETURN/HTML/异常面完全一致）。
+/// `$op` 由调用方本轮的取指提供：派发路径不再二次 `image.op(pc)`（观测式 source 每次
+/// `op` 都记一条取指事件，重复取指会让 trace 多记一条伪指令）。
 macro_rules! hot_step {
     ($exec:ident, $pc:ident, $op:ident) => {{
         (|| -> Result<bool, ErbError> {
@@ -605,6 +607,10 @@ macro_rules! hot_step {
         match op {
             OP_ASSIGN => {
                 if let Some((dst, expr)) = $exec.image().assign_site(pc) {
+                    // 求值期间（内建警告 / 错误行号 / current_source_line）帧 pc 须是当前语句。
+                    if let Some(f) = $exec.frames.last_mut() {
+                        f.pc = pc;
+                    }
                     $exec.assign(dst, expr)?;
                     $pc = pc + 1;
                     Ok(true)
@@ -615,6 +621,9 @@ macro_rules! hot_step {
             OP_JUMP => {
                 if let Some(target) = $exec.image().jump_target_site(pc) {
                     if target >= $exec.image().stmt_count() {
+                        if let Some(f) = $exec.frames.last_mut() {
+                            f.pc = pc;
+                        }
                         Err($exec.exec_error(
                             ExecErrorKind::InvalidOperand,
                             "jump target out of range",
@@ -629,6 +638,9 @@ macro_rules! hot_step {
             }
             OP_JUMP_IF_FALSE => {
                 if let Some((expr, target)) = $exec.image().jump_if_false_site(pc) {
+                    if let Some(f) = $exec.frames.last_mut() {
+                        f.pc = pc;
+                    }
                     if $exec.eval_bool(expr)? {
                         $pc = pc + 1;
                     } else {
@@ -3182,6 +3194,9 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }));
             }
             if pc >= self.image.stmt_count() {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
                 let e = self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range");
                 flush_stmts!();
                 return self.fail(e);
@@ -3190,6 +3205,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
             match op {
                 OP_ASSIGN => {
                     if let Some((dst, expr)) = self.image.assign_site(pc) {
+                        // 求值期间（内建警告 / 错误行号 / current_source_line）帧 pc 须是当前语句。
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc;
+                        }
                         if let Err(e) = self.assign(dst, expr) {
                             hot_error_exit!(e);
                         }
@@ -3202,6 +3221,9 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 OP_JUMP => {
                     if let Some(target) = self.image.jump_target_site(pc) {
                         if target >= self.image.stmt_count() {
+                            if let Some(f) = self.frames.last_mut() {
+                                f.pc = pc;
+                            }
                             let e = self.exec_error(
                                 ExecErrorKind::InvalidOperand,
                                 "jump target out of range",
@@ -3216,6 +3238,9 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }
                 OP_JUMP_IF_FALSE => {
                     if let Some((expr, target)) = self.image.jump_if_false_site(pc) {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc;
+                        }
                         let taken = match self.eval_bool(expr) {
                             Ok(b) => b,
                             Err(e) => hot_error_exit!(e),
@@ -3297,6 +3322,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     {
                         let tail = dst == crate::source::TAIL_CALL_DST;
                         let dst = if tail { crate::source::NO_DST } else { dst };
+                        // 实参求值期间（内建警告 / 错误行号）帧 pc 须是当前语句。
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc;
+                        }
                         let mut bindings = std::mem::take(&mut self.call_bindings_scratch);
                         if let Err(e) = crate::dispatch::eval_call_arg_bindings_into(
                             self,
