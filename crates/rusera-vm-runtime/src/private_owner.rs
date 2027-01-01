@@ -444,9 +444,16 @@ fn collect_arg(
             walk_node(src, *src_term, out);
         }
         ArgBody::ArraySort { dest, .. } => walk_node(src, *dest, out),
-        ArgBody::Call { args, .. } => {
-            // name 是被调函数名（串），不收集；args 是实参表达式节点。
+        ArgBody::Call {
+            name,
+            args,
+            params,
+        } => {
+            // `callTriple` 三列都是表达式节点：name 是方法名（CALLSHARP 为 `StrLiteral`
+            // 节点）、args 与 params 都是实参/形参表达式节点。
+            walk_node(src, *name, out);
             args.iter().for_each(|v| walk_node(src, *v, out));
+            params.iter().for_each(|v| walk_node(src, *v, out));
         }
         ArgBody::DtColumn { exprs, .. } => exprs.iter().for_each(|v| walk_node(src, *v, out)),
         ArgBody::PrintImg {

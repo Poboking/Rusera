@@ -212,6 +212,42 @@ fn dt_select_string_compare_follows_case_sensitive_flag() {
     assert_eq!(r, Value::Int(2));
 }
 
+/// DT_SELECT 表达式列名解析：.NET `DataTable.Select` 走 `Columns[name]` 大小写不敏感
+/// 索引器（`CaseSensitive=true` 只作用于字符串值比较），列名 `age` 必须命中 `AGE`。
+#[test]
+fn dt_select_column_names_resolve_case_insensitively() {
+    let mut state = StatefulState::new();
+    let mut clock = FakeClock;
+    let store = SharedStore::default();
+    let mut port = store.clone();
+    let mut ctx = setup(&mut state, &mut clock, &mut port);
+
+    call("DT_CREATE", &[strv("T")], &mut ctx);
+    call("DT_COLUMN_ADD", &[strv("T"), strv("AGE"), strv("int64")], &mut ctx);
+    call("DT_COLUMN_ADD", &[strv("T"), strv("NAME"), strv("string")], &mut ctx);
+    call(
+        "DT_ROW_ADD",
+        &[strv("T"), strv("AGE"), intv(10), strv("NAME"), strv("a")],
+        &mut ctx,
+    );
+    call(
+        "DT_ROW_ADD",
+        &[strv("T"), strv("AGE"), intv(30), strv("NAME"), strv("b")],
+        &mut ctx,
+    );
+
+    // 小写列名的 filter 照样命中（默认 CaseSensitive=true 不影响列名解析）。
+    let r = call("DT_SELECT", &[strv("T"), strv("age > 15")], &mut ctx);
+    assert_eq!(r, Value::Int(1));
+    // 大小写混写的 sort 列名照样定序。
+    let r = call(
+        "DT_SELECT",
+        &[strv("T"), strv("Name <> 'zzz'"), strv("Age DESC")],
+        &mut ctx,
+    );
+    assert_eq!(r, Value::Int(2));
+}
+
 #[test]
 fn dt_toxml_returns_data_and_writes_schema_to_results_one() {
     let mut state = StatefulState::new();

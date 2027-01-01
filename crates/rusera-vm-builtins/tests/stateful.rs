@@ -2004,9 +2004,26 @@ fn dt_clock_ids_pk_uniqueness_and_constraints() {
         Err(ErbError::Internal { .. })
     ));
     assert_eq!(int_of(call("DT_COLUMN_LENGTH", &[strv("T")], &mut ctx)), 3);
-    // 缺失值（成对形态的空位）→ ArgCanNotBeNull 文案；多参数数组形态显式 Unsupported。
-    let e = code_msg(call("DT_ROW_ADD", &[strv("T"), strv("Req"), None], &mut ctx));
-    assert!(e.contains("DT_ROW_ADD函数: 第3个参数不能省略"), "{e}");
+    // 空位实参（OmitStart = 1）→ 写 DBNull：可空列放行且入表；不可空列由 Rows.Add 闸
+    // （Internal，行不落表）拦。多参数数组形态仍显式 Unsupported。
+    let rows_before = int_of(call("DT_ROW_LENGTH", &[strv("T")], &mut ctx));
+    let e = match call("DT_ROW_ADD", &[strv("T"), strv("Req"), None], &mut ctx) {
+        Err(ErbError::Internal { at, detail }) => format!("{at}: {detail}"),
+        other => panic!("expected Rows.Add Internal, got {other:?}"),
+    };
+    assert!(e.contains("Rows.Add") && e.contains("不可空"), "{e}");
+    assert_eq!(int_of(call("DT_ROW_LENGTH", &[strv("T")], &mut ctx)), rows_before);
+    let nullable = int_of(call(
+        "DT_ROW_ADD",
+        &[strv("T"), strv("Req"), int(3), strv("Late"), None],
+        &mut ctx,
+    ));
+    assert!(nullable > second, "{nullable}");
+    assert_eq!(int_of(call("DT_ROW_LENGTH", &[strv("T")], &mut ctx)), rows_before + 1);
+    assert_eq!(
+        int_of(call("DT_CELL_ISNULL", &[strv("T"), int(rows_before), strv("Late")], &mut ctx)),
+        1
+    );
     let msg = unsupported_msg(call("DT_ROW_ADD", &[strv("T"), strv("A"), strv("B"), int(1)], &mut ctx));
     assert!(msg.contains("数组变量引用"), "{msg}");
     let msg = unsupported_msg(call("DT_ROW_SET", &[strv("T"), int(first), strv("A"), strv("B"), int(1)], &mut ctx));

@@ -330,8 +330,8 @@ fn internal(at: &str, detail: String) -> ErbError {
     }
 }
 
-/// 写一个单元格（`FunctionMethodCreator.cs:2210-2251`）。空值只在 `DT_CELL_SET`
-/// 路径可达（成对形态缺值由调用点先按 `ArgCanNotBeNull` 拒绝）。
+/// 写一个单元格（`FunctionMethodCreator.cs:2210-2251`）。空值可达路径：`DT_CELL_SET`
+/// 与 `DT_ROW_ADD` 成对形态的空位实参（`OmitStart = 1`，FunctionMethodCreator.cs:2142-2150）。
 fn set_cell(
     t: &mut DtTable,
     row: &mut Vec<Option<Cell>>,
@@ -350,15 +350,10 @@ fn set_cell(
     let col = &t.columns[ci];
     match v {
         None => {
-            if !col.allow_dbn {
-                return Err(internal(
-                    "set_cell",
-                    format!(
-                        "复刻 .NET NoNullAllowedException（FunctionMethodCreator.cs:2215）：列 {} 不可空，不能写 DBNull",
-                        col.name.units_s()
-                    ),
-                ));
-            }
+            // `v == null → row[name] = DBNull.Value`（FunctionMethodCreator.cs:2215）。
+            // 空位实参只来自 DT_ROW_ADD 的成对形态（OmitStart = 1，:2142-2150），新行尚未
+            // 挂表，.NET 在写入点不抛：不可空列由 Rows.Add 提交边界（commit_added_row，
+            // :2318）拦截。已挂表的 DT_CELL_SET 有自己的即时闸，不走本函数。
             row[ci] = None;
         }
         Some(Value::Str(s)) => {
@@ -794,13 +789,10 @@ fn dt_row_add(
     let mut j = 1;
     while j < args.len() {
         let col_name = req_str(args, j, name)?.clone();
-        let Some(v) = args.get(j + 1).and_then(|v| v.as_ref()) else {
-            return Err(code_err(format!(
-                "DT_ROW_ADD函数: 第{}个参数不能省略",
-                j + 2
-            )));
-        };
-        set_cell(t, &mut row, &col_name, name, Some(v))?;
+        // 空位实参（尾随逗号）合法保留为 None（`OmitStart = 1`，FunctionMethodCreator.cs:2142-2150），
+        // 由 set_cell 按 `v == null → DBNull`（:2215）落列；不可空列由 Rows.Add 闸（:2318）挡。
+        let v = args.get(j + 1).and_then(|v| v.as_ref());
+        set_cell(t, &mut row, &col_name, name, v)?;
         j += 2;
     }
     let ret = commit_added_row(t, row, id)?;
@@ -1701,6 +1693,17 @@ fn skip_ws(ch: &[char], mut i: usize) -> usize {
     i
 }
 
+/// `DataTable.Select(filter[, sort])` 的表达式列名解析：.NET 表达式解析器走
+/// `Columns[name]` 大小写不敏感索引器（`CaseSensitive=true` 只作用于字符串值比较），
+/// 先精确命中，未命中再忽略大小写回退；与 [DtTable::col_index] 的 `CaseSensitive`
+/// 口径区分（eraFL 新版 UPDATE.ERB 的 `DT_SELECT("WEAPON_STOCK", @"ID = {…}")`）。
+fn dt_select_col_index(t: &DtTable, name: &ErbStr) -> Option<usize> {
+    if let Some(ci) = t.col_index(name) {
+        return Some(ci);
+    }
+    t.columns.iter().position(|c| eq_ignore_case(&c.name, name))
+}
+
 fn parse_dt_select_filter(t: &DtTable, raw: &str) -> Result<Vec<DtSelCond>, ErbError> {
     let ch: Vec<char> = raw.chars().collect();
     let n = ch.len();
@@ -1772,8 +1775,7 @@ fn parse_dt_select_filter(t: &DtTable, raw: &str) -> Result<Vec<DtSelCond>, ErbE
                     .map_err(|_| dt_sel_error("筛选", raw))?,
             );
         }
-        let ci = t
-            .col_index(&ErbStr::from_str(&col_name))
+        let ci = dt_select_col_index(t, &ErbStr::from_str(&col_name))
             .ok_or_else(|| code_err(format!("函数 DT_SELECT 的筛选表达式找不到列 {col_name}：{raw}")))?;
         let col = &t.columns[ci];
         if (col.ty == DtType::String) != str_lit.is_some() {
@@ -1815,8 +1817,7 @@ fn parse_dt_select_sort(t: &DtTable, raw: &str) -> Result<Vec<DtSelKey>, ErbErro
             None => (p, ""),
             Some(sp) => (p[..sp].trim(), p[sp..].trim()),
         };
-        let ci = t
-            .col_index(&ErbStr::from_str(col_name))
+        let ci = dt_select_col_index(t, &ErbStr::from_str(col_name))
             .ok_or_else(|| code_err(format!("函数 DT_SELECT 的排序表达式找不到列 {col_name}：{raw}")))?;
         let desc = match dir {
             "" | "ASC" | "asc" => false,

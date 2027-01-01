@@ -179,7 +179,14 @@ fn html_print_skips_host_projection_and_ghost_buttons_until_enabled() {
     assert_eq!(html.len(), 1, "only the post-NOSKIP HTML line may exist");
     assert_eq!(html[0].buttons.len(), 1);
     assert_eq!(html[0].images.len(), 1);
-    assert!(!text_chunks(&mut exec).iter().any(|s| s.contains("ghost.png") || s == "XX"));
+    // option=1 直行：原始 HTML 原样作为唯一文本块下发（渲染层自行展平布局），
+    // SKIPDISP 期间不产块。
+    let chunks = text_chunks(&mut exec);
+    assert_eq!(
+        chunks,
+        vec!["<button value='1'>X</button><img src='ghost.png'>".to_string()],
+        "only the post-NOSKIP HTML line may be emitted"
+    );
 }
 
 #[test]

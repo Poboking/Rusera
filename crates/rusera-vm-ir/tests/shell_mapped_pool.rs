@@ -77,7 +77,11 @@ fn assert_shell_matches_full(image: &ProgramImage) {
     let m = image.mapped_stmt_pool().expect("mapped pool");
     assert_eq!(m.stmt_count(), ff.stmts.len() as u32);
     assert_eq!(m.string_count(), ff.strings.len());
-    assert_eq!(m.owned_heap_bytes(), (m.stmt_count() as usize + 1 + m.string_count() + 1) * 4);
+    // `owned_heap_bytes` 现含三张自有偏移表：语句记录 + 局部串 + 段 3 节点（各含哨兵末项）。
+    assert_eq!(
+        m.owned_heap_bytes(),
+        (m.stmt_count() as usize + 1 + m.string_count() + 1 + m.node_count() as usize + 1) * 4
+    );
     for i in 0..ff.strings.len() {
         assert_eq!(m.get_str(i), Some(ff.strings[i].as_str()), "串 {i} 不等");
     }

@@ -216,9 +216,25 @@ fn collect_arg_node_roots(body: &ArgBody, node_count: u32, out: &mut Vec<u32>) {
         }
         ArgBody::Ref { src_term, .. } => push(*src_term),
         ArgBody::ArraySort { dest, .. } => push(*dest),
-        ArgBody::Call { args, .. } => args.iter().for_each(|v| push(*v)),
+        ArgBody::Call { name, args, params } => {
+            // `callTriple`（ErbcWriter.kt:1144-1150）三列全是段 3 节点下标（name 是方法名
+            // 表达式节点、params 是实参表达式节点，SP_CALL/CALLF/CALL_SHARP 同形）。
+            push(*name);
+            args.iter().for_each(|v| push(*v));
+            params.iter().for_each(|v| push(*v));
+        }
         ArgBody::DtColumn { exprs, .. } => exprs.iter().for_each(|v| push(*v)),
-        ArgBody::PrintImg { parts, .. } => {
+        ArgBody::PrintImg {
+            name,
+            nameb,
+            namem,
+            parts,
+        } => {
+            // 三名与 `parts` 都是段 3 节点下标（ErbcWriter.kt:1046-1053 `internOpt(a.name)`；
+            // 缺省为 NONE_REF = u32::MAX，由 push 过滤）。
+            push(*name);
+            push(*nameb);
+            push(*namem);
             if let Some(parts) = parts {
                 for (v, _) in parts {
                     push(*v);

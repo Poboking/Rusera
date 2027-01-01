@@ -7,14 +7,25 @@ use rusera_vm_types::{ErbError, ErbStr, Value};
 /// 正则引擎以 Rust `str` 为输入；含未配对 UTF-16 代理项的实参若转成 `String`
 /// 会被替换成 U+FFFD，改变匹配/替换结果。这里显式拒绝，mode=2 字面替换仍走
 /// UTF-16 码元路径保持无损。
+fn unpaired_surrogate_err(fn_name: &str, arg_no: usize) -> ErbError {
+    raw_code_err(format!(
+        "{fn_name}函数: 第{arg_no}个参数包含未配对的 UTF-16 代理项，无法无损交给 UTF-8 正则引擎"
+    ))
+}
+
 fn regex_arg_text(fn_name: &str, arg_no: usize, value: &ErbStr) -> Result<String, ErbError> {
     char::decode_utf16(value.units().iter().copied())
         .collect::<Result<String, _>>()
-        .map_err(|_| {
-            raw_code_err(format!(
-                "{fn_name}函数: 第{arg_no}个参数包含未配对的 UTF-16 代理项，无法无损交给 UTF-8 正则引擎"
-            ))
-        })
+        .map_err(|_| unpaired_surrogate_err(fn_name, arg_no))
+}
+
+/// 只校验不转换：不经正则的热路径（ASCII 字面 STRCOUNT）同样必须拒绝未配对代理项，
+/// 否则会把正则路径原本的 CodeEE 静默改写成按 UTF-16 单元的计数结果。
+fn reject_unpaired_surrogates(fn_name: &str, arg_no: usize, value: &ErbStr) -> Result<(), ErbError> {
+    if char::decode_utf16(value.units().iter().copied()).any(|c| c.is_err()) {
+        return Err(unpaired_surrogate_err(fn_name, arg_no));
+    }
+    Ok(())
 }
 
 fn compile_regex(
@@ -386,6 +397,10 @@ pub(super) fn hot_htmlescape(args: &[Option<Value>]) -> Result<Value, ErbError> 
 pub(super) fn hot_strcount(args: &[Option<Value>]) -> Result<Value, ErbError> {
     let s = req_str(args, 0, "STRCOUNT")?;
     let pattern = req_str(args, 1, "STRCOUNT")?;
+    // 未配对代理项校验先于热路径（第 2 参、第 1 参的顺序同正则路径），
+    // 热路径只跳过编译/转码，不跳过校验。
+    reject_unpaired_surrogates("STRCOUNT", 2, pattern)?;
+    reject_unpaired_surrogates("STRCOUNT", 1, s)?;
     if ascii_literal_pattern_len(pattern.units()).is_some() {
         return Ok(Value::Int(count_ascii_literal(s.units(), pattern.units()) as i64));
     }
@@ -678,6 +693,10 @@ pub(super) fn invoke_with_warnings(
         "STRCOUNT" => {
             let s = req_str(args, 0, name)?;
             let pattern = req_str(args, 1, name)?;
+            // 未配对代理项校验先于热路径（第 2 参、第 1 参的顺序同正则路径），
+            // 热路径只跳过编译/转码，不跳过校验。
+            reject_unpaired_surrogates(name, 2, pattern)?;
+            reject_unpaired_surrogates(name, 1, s)?;
             // 热路径：纯字面 ASCII 模式（如地图逐格 `STRCOUNT(TILE,"<font color")`）
             // 直接在 UTF-16 单元上非重叠计数，免正则编译/UTF-16↔UTF-8 转换。
             if let Some(_plen) = ascii_literal_pattern_len(pattern.units()) {

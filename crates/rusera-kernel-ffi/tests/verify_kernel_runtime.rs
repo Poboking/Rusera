@@ -284,8 +284,11 @@ fn budget_one_step_resume_matches_golden() {
     // 10 块合计 +320（520→840；基线峰值 616→936）。对齐字段 `alignment: i32` 使每块结构体
     // 记账再 +8 字节（含对齐填充），10 块 +80（840→920；峰值 936→1016）。
     // golden 事件/状态文本不含样式字段，未受影响。
-    assert_eq!(st.heap_used, 920);
-    assert_eq!(st.heap_peak, 1016);
+    // 字符串记账快路（PERF 38d52f0）：`charge_string_bytes` 从 `try_charge`（计入 live）
+    // 改为 `check`（只做上限预检、不计 committed），`Strings` 类不再进 `heap_used`：
+    // 本用例原值 920 / 1016 各降 184 → 736 / 832；`mapped_program_bytes` / 块数不变。
+    assert_eq!(st.heap_used, 736);
+    assert_eq!(st.heap_peak, 832);
     assert_eq!(st.mapped_program_bytes, 3498);
     assert_eq!(st.block_blocks, 1);
     drain_once(&session);

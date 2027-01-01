@@ -82,9 +82,9 @@ fn print_newline_flag_drives_chunk_boundary() {
 }
 
 #[test]
-fn html_print_option1_keeps_visible_text_pending_without_split_or_newline() {
-    // option!=0：整段 HTML 的可见文本作为单个 Text 挂入当前 pending，不切 `<br>`、不发 Newline；
-    // 标签本身不上屏（渲染层解析归 HtmlRunFlatten 等价接线）。
+fn html_print_option1_keeps_raw_html_pending_without_split_or_newline() {
+    // option!=0：整段原始 HTML 作为单个 Text 挂入当前 pending（`SegmentKind::Html` 直传，
+    // 布局/标签由渲染层展平），不切 `<br>`、不发 Newline。
     let html = "<b>体力</b><br>[－][＋]";
     let img = build_main(|b| {
         let s = b.str_const(html);
@@ -98,7 +98,7 @@ fn html_print_option1_keeps_visible_text_pending_without_split_or_newline() {
         "option=1 不应切行或换行：{:?}",
         kinds(&mut exec)
     );
-    assert_eq!(texts(&mut exec), vec!["体力[－][＋]".to_string()]);
+    assert_eq!(texts(&mut exec), vec![html.to_string()]);
 }
 
 #[test]
