@@ -612,8 +612,8 @@ mod tests {
             code: LowerCode {
                 prog: &prog,
                 call_args: &call_args,
-                epool: &empty_nodes,
-                sarena: sp.nodes.as_slice(),
+                epool: crate::ExprLookup::Slice(&empty_nodes),
+                sarena: crate::ExprLookup::Slice(sp.nodes.as_slice()),
                 sstr: StrLookup::Slice(sp.strings.as_slice()),
                 stmts: StmtLookup::Pool(sp.stmts.as_slice()),
                 code_len: 1,

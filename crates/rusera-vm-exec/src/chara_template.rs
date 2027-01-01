@@ -69,6 +69,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
 
         // 预取目标变量 id 与数组长度（store 只读），避免与端口的可变借用冲突。
+        #[derive(Clone, Copy)]
         struct IntTarget {
             id: u32,
             size: i64,
@@ -146,6 +147,52 @@ impl<S: FlatStmtSource> KernelExec<S> {
         };
         if cstr_target.is_none() {
             self.chara_template_missing_defs += 1;
+        }
+
+        // 快路径：端口支持整行快照时只写显式条目（add_chara_slot 已把新槽清零，
+        // 缺省整数=0、缺省字符串=空串与逐项写入等价），避免 O(全列长度) 的逐元素查询/落库。
+        let snapshot = {
+            let host = self.host_mut().expect("host checked");
+            let port = host.character_port_mut().expect("port checked");
+            port.csv_snapshot(no, 0)?
+        };
+        if let Some(snap) = snapshot {
+            if let Some(id) = no_id {
+                self.write_int_sys_def(id, &[pos as i64], no)?;
+            }
+            for (field, idx, v) in &snap.int_vals {
+                let Some(t) = int_targets.iter().find(|t| t.field == *field) else {
+                    continue;
+                };
+                if *idx < 0 || *idx >= t.size {
+                    continue;
+                }
+                self.write_int_sys_def(t.id, &[pos as i64, *idx], *v)?;
+                if let Some((mid, msize)) = t.maxbase {
+                    if *idx < msize {
+                        self.write_int_sys_def(mid, &[pos as i64, *idx], *v)?;
+                    }
+                }
+            }
+            for (id, field) in &str_targets {
+                let s = match field {
+                    CharCsvStrField::Name => snap.name.as_ref(),
+                    CharCsvStrField::CallName => snap.callname.as_ref(),
+                    CharCsvStrField::Nickname => snap.nickname.as_ref(),
+                    CharCsvStrField::MasterName => snap.mastername.as_ref(),
+                };
+                if let Some(s) = s {
+                    self.sys.write_str(*id, &[pos as i64], s.clone())?;
+                }
+            }
+            if let Some((cstr_id, size)) = cstr_target {
+                for (idx, s) in &snap.cstr {
+                    if *idx >= 0 && *idx < size {
+                        self.sys.write_str(cstr_id, &[pos as i64, *idx], s.clone())?;
+                    }
+                }
+            }
+            return Ok(());
         }
 
         // 从端口采集（端口可变借用期间不碰 self.sys）。

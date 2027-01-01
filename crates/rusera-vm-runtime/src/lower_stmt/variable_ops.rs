@@ -107,7 +107,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                 let ArgBody::U32x5([dest, index, term, start, end]) = &arg.body else {
                     return unsupported(pc, "CVARSET argument shape is not U32x5");
                 };
-                let nodes: &'a [ExprNode] = self.code.sarena;
+                let nodes = self.code.sarena;
                 let Some(ExprNode::VarRef {
                     name,
                     sub_key,

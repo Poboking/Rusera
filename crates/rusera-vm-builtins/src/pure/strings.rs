@@ -252,6 +252,94 @@ fn replace_literal_units(s: &[u16], from: &[u16], to: &[u16]) -> Vec<u16> {
     out
 }
 
+/// 解析标准十六进制数字格式 `X`/`x` 后跟可选 ASCII 精度；非该族或精度超大（>64）
+/// 返回 None 交回通用 .NET 格式器（保错误文案与巨额补零语义）。
+fn parse_hex_format(funits: &[u16]) -> Option<(usize, bool)> {
+    let first = *funits.first()?;
+    let lower = match first {
+        u if u == b'X' as u16 => false,
+        u if u == b'x' as u16 => true,
+        _ => return None,
+    };
+    let mut width = 0usize;
+    for &u in &funits[1..] {
+        if !(b'0' as u16..=b'9' as u16).contains(&u) {
+            return None;
+        }
+        width = width.checked_mul(10)?.checked_add((u - b'0' as u16) as usize)?;
+        if width > 64 {
+            return None;
+        }
+    }
+    Some((width, lower))
+}
+
+/// `Int64.ToString("X[precision]")` 的直接 UTF-16 输出：`value as u64` 的十六进制
+/// （负数即 64 位二进制补码），最小宽度左补 0，大小写按 X/x。
+fn hex_units(value: i64, width: usize, lower: bool) -> Vec<u16> {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let table = if lower { LOWER } else { UPPER };
+    let mut rev = [0u16; 16];
+    let mut n = 0usize;
+    let mut t = value as u64;
+    if t == 0 {
+        rev[0] = b'0' as u16;
+        n = 1;
+    } else {
+        while t != 0 {
+            rev[n] = table[(t & 0xf) as usize] as u16;
+            n += 1;
+            t >>= 4;
+        }
+    }
+    let pad = width.saturating_sub(n);
+    let mut out = Vec::with_capacity(pad + n);
+    out.resize(pad, b'0' as u16);
+    for i in (0..n).rev() {
+        out.push(rev[i]);
+    }
+    out
+}
+
+/// 无正则元字符的 ASCII 字面模式返回长度；空串/含非 ASCII/含元字符返回 None。
+fn ascii_literal_pattern_len(pat: &[u16]) -> Option<usize> {
+    if pat.is_empty() {
+        return None;
+    }
+    for &u in pat {
+        if u >= 128 {
+            return None;
+        }
+        let b = u as u8;
+        if matches!(
+            b,
+            b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']'
+                | b'{' | b'}' | b'|'
+        ) {
+            return None;
+        }
+    }
+    Some(pat.len())
+}
+
+/// 非重叠字面计数（Regex::count_matches 对纯字面 ASCII 模式的等价结果）。
+fn count_ascii_literal(hay: &[u16], needle: &[u16]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let step = needle.len();
+    let first = needle[0];
+    while i + step <= hay.len() {
+        if hay[i] == first && &hay[i..i + step] == needle {
+            count += 1;
+            i += step;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 pub(super) fn invoke_with_warnings(
     code: &str,
     args: &[Option<Value>],
@@ -324,19 +412,26 @@ pub(super) fn invoke_with_warnings(
         "TOSTR" => {
             let v = req_int(args, 0, name)?;
             let fmt = match args.get(1).and_then(|v| v.as_ref()) {
-                None => {
-                    return Ok(Value::Str(ErbStr::from_units(
-                        v.to_string().encode_utf16().collect::<Vec<_>>().as_slice(),
-                    )))
-                }
+                None => return Ok(Value::Str(ErbStr::from_str(&v.to_string()))),
                 Some(Value::Str(s)) => s,
                 Some(_) => return Err(raw_code_err("函数参数类型错误：需要字符串")),
             };
-            match format_dotnet(v, fmt.units(), &"TOSTR".encode_utf16().collect::<Vec<_>>()) {
-                Ok(units) => Ok(Value::Str(ErbStr::from_units(&units))),
+            let funits = fmt.units();
+            if funits.is_empty() {
+                return Ok(Value::Str(ErbStr::from_str(&v.to_string())));
+            }
+            // 热路径：X/x 标准十六进制格式（如颜色 "#%TOSTR(COLOR,"X6")%"）直写缓冲，
+            // 绕开通用格式器每调用 4~5 次临时 String/Vec 分配。
+            if let Some((width, lower)) = parse_hex_format(funits) {
+                return Ok(Value::Str(ErbStr::from_vec(hex_units(v, width, lower))));
+            }
+            const FN_UNITS: [u16; 5] =
+                [b'T' as u16, b'O' as u16, b'S' as u16, b'T' as u16, b'R' as u16];
+            match format_dotnet(v, funits, &FN_UNITS) {
+                Ok(units) => Ok(Value::Str(ErbStr::from_vec(units))),
                 Err(e) => Err(ErbError::Code {
                     kind: rusera_vm_types::CodeErrorKind::Other,
-                    message: ErbStr::from_units(&e.message_units()),
+                    message: ErbStr::from_vec(e.message_units()),
                     line: 0,
                 }),
             }
@@ -450,7 +545,17 @@ pub(super) fn invoke_with_warnings(
         // 唯一实现在 rusera-vm-fn::html_entities（UTF-16 code units，代理对/孤立代理原样保留）。
         "HTML_ESCAPE" => {
             let s = req_str(args, 0, name)?;
-            Ok(Value::Str(ErbStr::from_units(&rusera_vm_fn::html_entities::html_escape(s.units()))))
+            // 无 & < > " ' 的普通文本直接共享原串，零分配（地图逐格热路径）。
+            if !s
+                .units()
+                .iter()
+                .any(|&u| matches!(u, 0x26 | 0x3E | 0x3C | 0x22 | 0x27))
+            {
+                return Ok(Value::Str(s.clone()));
+            }
+            Ok(Value::Str(ErbStr::from_vec(
+                rusera_vm_fn::html_entities::html_escape(s.units()),
+            )))
         }
         "HTML_TOPLAINTEXT" => {
             let s = req_str(args, 0, name)?;
@@ -479,8 +584,23 @@ pub(super) fn invoke_with_warnings(
             if mode == 1 {
                 return Err(raw_code_err("REPLACE函数: 第3个参数不是字符串型1维数组变量"));
             }
+            // 热路径：单个非 ASCII 字符（如零宽空格 U+200B）删空 —— 纯字面过滤，不编译正则。
+            if mode == 0
+                && to.is_empty()
+                && from.units().len() == 1
+                && from.units()[0] >= 0x80
+            {
+                let target = from.units()[0];
+                let units = s.units();
+                if !units.contains(&target) {
+                    return Ok(Value::Str(s.clone()));
+                }
+                let mut out = Vec::with_capacity(units.len());
+                out.extend(units.iter().copied().filter(|&u| u != target));
+                return Ok(Value::Str(ErbStr::from_vec(out)));
+            }
             if mode == 2 {
-                return Ok(Value::Str(ErbStr::from_units(&replace_literal_units(
+                return Ok(Value::Str(ErbStr::from_vec(replace_literal_units(
                     s.units(),
                     from.units(),
                     to.units(),
@@ -494,7 +614,7 @@ pub(super) fn invoke_with_warnings(
                 .replace_all_dotnet(&input, &rep)
                 .map_err(|err| raw_code_err(err.message(name)))?;
             let units: Vec<u16> = out.encode_utf16().collect();
-            Ok(Value::Str(ErbStr::from_units(&units)))
+            Ok(Value::Str(ErbStr::from_vec(units)))
         }
         // spec: FunctionMethodCreator.cs:5433-5460 StrCountMethod; Kotlin
         // PureMethods.kt:1607-1622. 非重叠正则匹配计数；Rust `regex` 默认 Unicode
@@ -502,6 +622,12 @@ pub(super) fn invoke_with_warnings(
         "STRCOUNT" => {
             let s = req_str(args, 0, name)?;
             let pattern = req_str(args, 1, name)?;
+            // 热路径：纯字面 ASCII 模式（如地图逐格 `STRCOUNT(TILE,"<font color")`）
+            // 直接在 UTF-16 单元上非重叠计数，免正则编译/UTF-16↔UTF-8 转换。
+            if let Some(_plen) = ascii_literal_pattern_len(pattern.units()) {
+                let n = count_ascii_literal(s.units(), pattern.units());
+                return Ok(Value::Int(n as i64));
+            }
             let pat = regex_arg_text(name, 2, pattern)?;
             let re = compile_regex(name, &pat)?;
             let input = regex_arg_text(name, 1, s)?;

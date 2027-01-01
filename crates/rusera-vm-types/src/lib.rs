@@ -52,7 +52,9 @@ impl ErbReal {
 pub struct StrId(pub u32);
 
 struct StrBuf {
-    units: Box<[u16]>,
+    /// 可变长缓冲：拼接赋值（自增至长串）可在 Rc 独占时原地 extend，避免每格复制整条
+    /// 前缀的 O(n²) 拷贝；共享时经 COW 退化回整段复制，值语义不变。
+    units: Vec<u16>,
 }
 
 /// 运行时字符串值：不可变 UTF-16 代码元序列；允许孤立代理项。
@@ -64,9 +66,11 @@ pub struct ErbStr(Rc<StrBuf>);
 
 thread_local! {
     /// 每线程一个空串缓冲单例；`ErbStr::empty()` 只做 `Rc::clone`（无分配）。
-    static EMPTY_STR_BUF: Rc<StrBuf> = Rc::new(StrBuf {
-        units: Vec::new().into_boxed_slice(),
-    });
+    static EMPTY_STR_BUF: Rc<StrBuf> = Rc::new(StrBuf { units: Vec::new() });
+    /// 单 UTF-16 单元串驻留表（惰性分配 512KB/线程）：地图逐字符绘制等热路径反复取
+    /// `SUBSTRINGU(...,1)`/`CHARATU` 同一字符时零堆分配、零引用计数抖动。
+    static UNIT_STR_CACHE: std::cell::RefCell<Vec<Option<ErbStr>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl ErbStr {
@@ -79,17 +83,58 @@ impl ErbStr {
     pub fn from_units(u: &[u16]) -> Self {
         if u.is_empty() {
             Self::empty()
+        } else if u.len() == 1 {
+            let idx = u[0] as usize;
+            UNIT_STR_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.is_empty() {
+                    cache.resize_with(0x10000, || None);
+                }
+                if let Some(s) = &cache[idx] {
+                    return s.clone();
+                }
+                let s = ErbStr(Rc::new(StrBuf { units: u.to_vec() }));
+                cache[idx] = Some(s.clone());
+                s
+            })
         } else {
-            ErbStr(Rc::new(StrBuf {
-                units: u.to_vec().into_boxed_slice(),
-            }))
+            ErbStr(Rc::new(StrBuf { units: u.to_vec() }))
         }
+    }
+
+    /// 零二次拷贝构造：直接接管已建好的 UTF-16 缓冲（拼接/替换热路径用）。
+    #[inline]
+    pub fn from_vec(units: Vec<u16>) -> Self {
+        if units.is_empty() {
+            Self::empty()
+        } else {
+            ErbStr(Rc::new(StrBuf { units }))
+        }
+    }
+
+    /// 追加语义（等价 `self + extra` 的不可变字符串结果）：独占且有空余容量时原地
+    /// extend；共享或空串时按 COW 复制。调用方需自行保持原有 Strings 预算记账。
+    pub fn append_cow(mut self, extra: &ErbStr) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        if self.is_empty() {
+            return extra.clone();
+        }
+        if let Some(buf) = Rc::get_mut(&mut self.0) {
+            buf.units.extend_from_slice(extra.units());
+            return self;
+        }
+        let total = self.len_units() as usize + extra.len_units() as usize;
+        let mut u = Vec::with_capacity(total);
+        u.extend_from_slice(self.units());
+        u.extend_from_slice(extra.units());
+        ErbStr::from_vec(u)
     }
 
     /// 便捷构造（测试 / 诊断文案）：UTF-8 `&str` 转 UTF-16 代码元。
     pub fn from_str(s: &str) -> Self {
-        // 直接收进 Box<[u16]>：一次分配得到最终不可变缓冲，不再 Vec 后再克隆成 boxed slice。
-        let units: Box<[u16]> = s.encode_utf16().collect();
+        let units: Vec<u16> = s.encode_utf16().collect();
         if units.is_empty() {
             Self::empty()
         } else {
@@ -109,13 +154,12 @@ impl ErbStr {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len_units() == 0
+        self.0.units.is_empty()
     }
 
     /// 仅身份快检；相等仍按 units 比。
     pub fn ptr_eq(&self, o: &Self) -> bool {
-        // 空串单例是线程本地的：跨线程比较空串也按同一身份处理。
-        if self.len_units() == 0 && o.len_units() == 0 {
+        if self.is_empty() && o.is_empty() {
             return true;
         }
         Rc::ptr_eq(&self.0, &o.0)
@@ -125,7 +169,7 @@ impl ErbStr {
     /// 空串不计账。
     #[inline]
     pub fn buf_bytes(&self) -> u64 {
-        if self.len_units() == 0 {
+        if self.is_empty() {
             0
         } else {
             erbstr_buf_bytes(self.len_units())
@@ -135,7 +179,7 @@ impl ErbStr {
     /// 内部身份 id（stats 去重用；空串 0）。不是稳定 API 语义，仅用于本进程观测。
     #[inline]
     pub fn ptr_id(&self) -> usize {
-        if self.len_units() == 0 {
+        if self.is_empty() {
             0
         } else {
             Rc::as_ptr(&self.0) as usize

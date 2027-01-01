@@ -515,6 +515,33 @@ pub trait ConsolePort {
     ) {
     }
 
+    /// 与 [`Self::console_emit_chunk`] 同语义的 ErbStr 直传版：默认实现对 `text`/`font_face`
+    /// 转 UTF-8 后委托旧方法；宿主覆写后可避免每块 UTF-16→UTF-8 临时 `String` 与二次复制
+    /// （HTML_PRINT 逐行热路径每帧数十块）。
+    #[allow(clippy::too_many_arguments)]
+    fn console_emit_chunk_erb(
+        &mut self,
+        kind: ConsolePrintKind,
+        text: &ErbStr,
+        fore: Option<[u8; 3]>,
+        back: Option<[u8; 3]>,
+        font_style: i32,
+        font_face: &ErbStr,
+        button_int: Option<i64>,
+        button_str: &str,
+    ) {
+        self.console_emit_chunk(
+            kind,
+            &text.to_string(),
+            fore,
+            back,
+            font_style,
+            &font_face.to_string(),
+            button_int,
+            button_str,
+        );
+    }
+
     /// CLEARTEXT：清空整个显示缓冲（默认 no-op）。
     fn console_clear_text(&mut self) {}
 
@@ -803,6 +830,22 @@ pub enum CharCsvIntField {
     Juel,
 }
 
+/// 角色 CSV 模板整行快照（ADDCHARA 热路径批量读取用）。
+///
+/// 仅包含模板显式给出的项：整数列缺省为 0、CSTR 缺省为空串、名字缺省为空串，
+/// 与 `csv_str`/`csv_cstr`/`csv_int` 逐项查询的语义一致（默认值由调用方零初始化槽保证）。
+#[derive(Clone, Debug, Default)]
+pub struct CharaCsvSnapshot {
+    pub name: Option<ErbStr>,
+    pub callname: Option<ErbStr>,
+    pub nickname: Option<ErbStr>,
+    pub mastername: Option<ErbStr>,
+    /// (列, 下标, 值) 仅含模板显式条目；顺序不保证，缺省条目等价于 0。
+    pub int_vals: Vec<(CharCsvIntField, i64, i64)>,
+    /// (下标, 值) 仅含模板显式条目；缺省条目等价于空串。
+    pub cstr: Vec<(i64, ErbStr)>,
+}
+
 /// 角色模板 / 变量状态ポート（Character 域 19 名）。
 ///
 /// C# 锚：`FunctionMethodCreator.cs:3110-3419`（GETCHARA/GETSPCHARA/CSV*/EXISTCSV/
@@ -857,6 +900,12 @@ pub trait CharacterPort {
         _is_sp: i64,
     ) -> Result<i64, ErbError> {
         Err(port_unsupported("CSVBASE", "CharacterPort"))
+    }
+
+    /// 批量导出角色模板显式条目（ADDCHARA 热路径）：`Ok(None)` 表示端口未实现该
+    /// 快路径，调用方回落到逐项 `csv_str`/`csv_int`/`csv_cstr` 查询。
+    fn csv_snapshot(&mut self, _no: i64, _is_sp: i64) -> Result<Option<CharaCsvSnapshot>, ErbError> {
+        Ok(None)
     }
 
     /// `FINDCHARA` / `FINDLASTCHARA` 的宿主端口扩展点（值实参形态）。

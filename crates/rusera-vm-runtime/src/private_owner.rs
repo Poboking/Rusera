@@ -83,10 +83,7 @@ impl BodyRefIndex {
                                 if crate::is_stmt_marker_opcode(ins.op) && ins.a >= 0 {
                                     if let Some(m) = mapped {
                                         let stmt = m.decode_stmt(ins.a as u32)?;
-                                        let src = PoolSrc::Mapped {
-                                            nodes: pool.nodes.as_slice(),
-                                            m,
-                                        };
+                                        let src = PoolSrc::Mapped { m };
                                         collect_stmt(&stmt, src, &mut set, &mut bound);
                                     } else if let Some(stmt) = pool.stmts.get(ins.a as usize) {
                                         let src = PoolSrc::Owned {
@@ -359,7 +356,6 @@ enum PoolSrc<'a> {
         strings: &'a [String],
     },
     Mapped {
-        nodes: &'a [ExprNode],
         m: &'a rusera_vm_ir::MappedStmtPool,
     },
 }
@@ -369,14 +365,7 @@ impl<'a> PoolSrc<'a> {
     fn get_str(self, id: usize) -> Option<&'a str> {
         match self {
             PoolSrc::Owned { strings, .. } => strings.get(id).map(String::as_str),
-            PoolSrc::Mapped { m, .. } => m.get_str(id),
-        }
-    }
-
-    #[inline]
-    fn nodes(self) -> &'a [ExprNode] {
-        match self {
-            PoolSrc::Owned { nodes, .. } | PoolSrc::Mapped { nodes, .. } => nodes,
+            PoolSrc::Mapped { m } => m.get_str(id),
         }
     }
 }
@@ -499,10 +488,19 @@ fn collect_arg(
 /// 递归 DFS 表达式节点（子节点下标严格小于父节点，见 `StmtPool::validate`），
 /// 收集 `ExprNode::VarRef` 的变量名。
 fn walk_node(src: PoolSrc<'_>, idx: u32, out: &mut HashSet<String>) {
-    let Some(node) = src.nodes().get(idx as usize) else {
-        return;
+    // 极简壳：段 3 节点不常驻，Mapped 路径从只读快照按需解单节点（owned 后即用即释）；
+    // owned 路径仍零拷贝借用切片。两者产出逐字一致。
+    let node: std::borrow::Cow<'_, ExprNode> = match src {
+        PoolSrc::Owned { nodes, .. } => match nodes.get(idx as usize) {
+            Some(n) => std::borrow::Cow::Borrowed(n),
+            None => return,
+        },
+        PoolSrc::Mapped { m } => match m.decode_node(idx) {
+            Ok(n) => std::borrow::Cow::Owned(n),
+            Err(_) => return,
+        },
     };
-    if let ExprNode::VarRef { name, .. } = node {
+    if let ExprNode::VarRef { name, .. } = node.as_ref() {
         out.insert(name.to_ascii_uppercase());
     }
     for child in node.child_indices() {

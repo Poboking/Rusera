@@ -40,6 +40,23 @@ use format::{
 /// `.NET` `double.ToString()`（Invariant G）共享格式化核；builtins SQL 参数求值唯一复用。
 pub use format::format_dotnet_g;
 
+pub mod profile {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static SQL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SQL_CNT: AtomicU64 = AtomicU64::new(0);
+    #[inline]
+    pub fn hit(ns: u64) {
+        SQL_NS.fetch_add(ns, Ordering::Relaxed);
+        SQL_CNT.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn take() -> (u64, u64) {
+        (
+            SQL_NS.swap(0, Ordering::Relaxed),
+            SQL_CNT.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
 /// `SqlPort` 的真实 SQLite 实现：会话状态（连接/reader）随端口实例存续（对齐 Kotlin
 /// `store.aux["sql"]` 的每 VM 一份口径，铁律 4 无静态全局）。
 pub struct RustSqlitePort {
@@ -421,7 +438,8 @@ impl SqlPort for RustSqlitePort {
     );
 
     fn invoke(&mut self, name: &str, args: &[Option<Value>]) -> Result<Value, ErbError> {
-        match name {
+        let t0 = std::time::Instant::now();
+        let r = match name {
             "SQL_CONNECT" => self.m_connect(args),
             "SQL_CONNECTION_OPEN" => self.m_connection_open(args),
             "SQL_DISCONNECT" => self.m_disconnect(args),
@@ -465,6 +483,8 @@ impl SqlPort for RustSqlitePort {
             other => Err(code_err(format!(
                 "有状态内建 {other}：rusera-vm-sql 未覆盖该 SQL 函数"
             ))),
-        }
+        };
+        profile::hit(t0.elapsed().as_nanos() as u64);
+        r
     }
 }

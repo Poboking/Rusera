@@ -1982,6 +1982,9 @@ define_flat_source! {
         ref global_const_slot(_slot: u32, _is_str: bool) -> bool = {
         false
     };
+        ref global_const_ranges() -> &[(u32, u32, bool)] = {
+        &[]
+    };
     }
     FlatSourceVars {
         ref var_dims(_name: &str, _fn_id: u32) -> Option<VarDims> = {
@@ -2906,6 +2909,7 @@ fn resolve_btree_name_exact_then_upper<'a, V>(
 }
 
 impl FlatStmtSource for FlatImage {
+    #[inline]
     fn stmt_count(&self) -> u32 {
         self.ops.len() as u32
     }
@@ -2918,51 +2922,63 @@ impl FlatStmtSource for FlatImage {
     fn data_section(&self, pc: StmtIdx) -> Option<&[Vec<crate::vm::DataItem>]> {
         self.data_sections.get(&pc).map(Vec::as_slice)
     }
+    #[inline]
     fn function_count(&self) -> u32 {
         self.funcs.len() as u32
     }
+    #[inline]
     fn expr_count(&self) -> u32 {
         self.exprs.len() as u32
     }
     fn form_count(&self) -> u32 {
         self.forms.len() as u32
     }
+    #[inline]
     fn op(&self, pc: StmtIdx) -> u8 {
         self.ops[pc as usize]
     }
+    #[inline]
     fn site(&self, pc: StmtIdx) -> Site {
         self.sites[pc as usize].clone()
     }
+    #[inline]
     fn expr(&self, e: ExprIdx) -> ExprRec {
         self.exprs[e as usize]
     }
+    #[inline]
     fn expr_const(&self, idx: u32) -> i64 {
         self.expr_consts[idx as usize]
     }
     fn expr_const_count(&self) -> u32 {
         self.expr_consts.len() as u32
     }
+    #[inline]
     fn expr_str(&self, idx: u32) -> u32 {
         self.expr_str_ids[idx as usize]
     }
     fn expr_str_count(&self) -> u32 {
         self.expr_str_ids.len() as u32
     }
+    #[inline]
     fn form(&self, f: FormIdx) -> Form {
         self.forms[f as usize]
     }
+    #[inline]
     fn form_piece(&self, idx: u32) -> FormPiece {
         self.pieces[idx as usize]
     }
+    #[inline]
     fn expr_pool(&self, f: FormIdx) -> &[ExprIdx] {
         &self.expr_pool[f as usize]
     }
     fn form_piece_count(&self, f: FormIdx) -> u32 {
         self.forms[f as usize].piece_len
     }
+    #[inline]
     fn string(&self, id: u32) -> &[u16] {
         &self.strings[id as usize]
     }
+    #[inline]
     fn string_count(&self) -> u32 {
         self.strings.len() as u32
     }
@@ -2972,9 +2988,11 @@ impl FlatStmtSource for FlatImage {
         // 回退，口径与 `ProgramImage::function` 一致。
         resolve_name_exact_then_upper(&self.name_index, name).copied()
     }
+    #[inline]
     fn func(&self, id: FnId) -> &FuncMeta {
         &self.funcs[id as usize]
     }
+    #[inline]
     fn global_counts(&self) -> (u32, u32) {
         (self.globals_int, self.globals_str)
     }
@@ -3008,12 +3026,15 @@ impl FlatStmtSource for FlatImage {
     fn global_static_str_reset_defaults(&self) -> &[(u32, String)] {
         &self.global_static_str_reset_defaults
     }
+    #[inline]
     fn private_int_init(&self, fn_id: FnId) -> &[(u32, i64)] {
         self.private_int_init.get(fn_id as usize).map(Vec::as_slice).unwrap_or(&[])
     }
+    #[inline]
     fn private_str_init(&self, fn_id: FnId) -> &[(u32, String)] {
         self.private_str_init.get(fn_id as usize).map(Vec::as_slice).unwrap_or(&[])
     }
+    #[inline]
     fn private_const_locals(&self, fn_id: FnId) -> &[(u32, u32, bool)] {
         self.private_const_locals.get(fn_id as usize).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -3022,12 +3043,16 @@ impl FlatStmtSource for FlatImage {
             .iter()
             .any(|(base, len, s)| *s == is_str && slot >= *base && slot < base.saturating_add(*len))
     }
+    fn global_const_ranges(&self) -> &[(u32, u32, bool)] {
+        &self.global_const
+    }
     fn func_local_int_init(&self) -> &[(u32, u32, i64)] {
         &self.func_local_int_init
     }
     fn func_local_str_init(&self) -> &[(u32, u32, u32)] {
         &self.func_local_str_init
     }
+    #[inline]
     fn func_local_float(&self, fn_id: FnId) -> u32 {
         self.func_local_float.get(fn_id as usize).copied().unwrap_or(0)
     }
@@ -3081,33 +3106,43 @@ impl FlatStmtSource for FlatImage {
     fn block_blocks(&self) -> u32 {
         self.block_blocks
     }
+    #[inline]
     fn for_rec_count(&self) -> u32 {
         self.for_recs.len() as u32
     }
+    #[inline]
     fn for_rec(&self, idx: u32) -> ForRec {
         self.for_recs[idx as usize]
     }
+    #[inline]
     fn switch_case_count(&self) -> u32 {
         self.switch_cases.len() as u32
     }
+    #[inline]
     fn switch_case(&self, idx: u32) -> SwitchCase {
         self.switch_cases[idx as usize]
     }
+    #[inline]
     fn wait_spec(&self, pc: StmtIdx) -> Option<crate::wait::WaitSpec> {
         self.wait_specs.get(pc as usize).and_then(|s| s.clone())
     }
+    #[inline]
     fn call_expr_count(&self) -> u32 {
         self.call_exprs.len() as u32
     }
+    #[inline]
     fn call_expr(&self, idx: u32) -> CallExprRec {
         self.call_exprs[idx as usize]
     }
+    #[inline]
     fn call_arg_count(&self) -> u32 {
         self.call_args.len() as u32
     }
+    #[inline]
     fn call_arg(&self, idx: u32) -> ExprIdx {
         self.call_args[idx as usize]
     }
+    #[inline]
     fn func_params(&self, fn_id: FnId) -> &[ParamSlot] {
         self.func_params
             .get(fn_id as usize)
@@ -3120,6 +3155,7 @@ impl FlatStmtSource for FlatImage {
     fn call_arg_spec(&self, idx: u32) -> CallArgSpec {
         self.call_arg_specs[idx as usize]
     }
+    #[inline]
     fn func_param_defaults(&self, fn_id: FnId) -> &[Option<ParamDefault>] {
         self.func_param_defaults
             .get(fn_id as usize)

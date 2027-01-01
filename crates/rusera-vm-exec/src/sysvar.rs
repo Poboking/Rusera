@@ -29,7 +29,7 @@ use rusera_vm_types::{CodeErrorKind, ErbError, ExecErrorKind};
 /// `GameBaseStr` 用 `name()` 查 GAMEBASE；其余为时钟/配置/调试端口。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PseudoVarId {
-    name: String,
+    name: std::rc::Rc<str>,
     kind: PseudoKind,
     typ: VarType,
 }
@@ -70,7 +70,10 @@ impl PseudoVarId {
 pub struct SysVars {
     store: VariableStore,
     by_name: HashMap<String, u32>,
-    pseudo_by_name: HashMap<String, PseudoVarId>,
+    pseudo_by_name: HashMap<String, u32>,
+    /// 伪变量定义表（下标即 `pseudo_by_name` 的值；`PseudoVarId::name` 为 `Rc<str>`，
+    /// 克隆只增引用计数不分配）。
+    pseudo_list: Vec<PseudoVarId>,
     /// 保留整数系统槽的稳定 def id（store 定义表在桥生命周期内不变）。
     result_id: Option<u32>,
     count_id: Option<u32>,
@@ -91,20 +94,24 @@ impl SysVars {
             by_name.insert(crate::source::upper_ident(&def.name), id as u32);
         }
         let mut pseudo_by_name = HashMap::new();
+        let mut pseudo_list: Vec<PseudoVarId> = Vec::new();
         for nd in named_system_defs() {
             if nd.storage == Storage::Pseudo {
                 if let Some(kind) = nd.pseudo {
                     let up = crate::source::upper_ident(&nd.name);
-                    pseudo_by_name.insert(
-                        up,
-                        PseudoVarId { name: nd.name, kind, typ: nd.typ },
-                    );
+                    let idx = pseudo_list.len() as u32;
+                    pseudo_list.push(PseudoVarId {
+                        name: std::rc::Rc::from(nd.name.as_str()),
+                        kind,
+                        typ: nd.typ,
+                    });
+                    pseudo_by_name.insert(up, idx);
                 }
             }
         }
         let result_id = by_name.get("RESULT").copied();
         let count_id = by_name.get("COUNT").copied();
-        Self { store, by_name, pseudo_by_name, result_id, count_id }
+        Self { store, by_name, pseudo_by_name, pseudo_list, result_id, count_id }
     }
 
     /// `RESULT` 实存定义 id；构造桥时缓存，热路径无需字符串哈希。
@@ -133,13 +140,31 @@ impl SysVars {
 
     /// 解析伪变量名（大小写不敏感；16 个 `PSEUDO` + 12 个 `GAMEBASE_*`）。
     pub fn resolve_pseudo(&self, name: &str) -> Option<PseudoVarId> {
+        self.pseudo_index(name).and_then(|i| self.pseudo_list.get(i as usize).cloned())
+    }
+
+    fn pseudo_index(&self, name: &str) -> Option<u32> {
         if name.is_empty() {
             return None;
         }
         if let Some(id) = self.pseudo_by_name.get(name) {
-            return Some(id.clone());
+            return Some(*id);
         }
-        self.pseudo_by_name.get(&crate::source::upper_ident(name)).cloned()
+        self.pseudo_by_name.get(&crate::source::upper_ident(name)).copied()
+    }
+
+    /// 伪变量名（UTF-16 单元）→ 伪变量表下标；热路径零堆分配。
+    pub(crate) fn resolve_pseudo_units_index(&self, units: &[u16]) -> Option<u32> {
+        let mut buf = [0u8; 128];
+        if let Some(key) = uppercase_ascii_units(units, &mut buf) {
+            return self.pseudo_by_name.get(key).copied();
+        }
+        self.pseudo_index(&String::from_utf16_lossy(units))
+    }
+
+    /// 按伪变量表下标取定义（缓存命中路径用）。
+    pub(crate) fn pseudo_at(&self, idx: u32) -> Option<&PseudoVarId> {
+        self.pseudo_list.get(idx as usize)
     }
 
     /// 同 [`Self::resolve`]，但直接吃 image 的 UTF-16 名字单元：热读路径把 ASCII
@@ -155,11 +180,8 @@ impl SysVars {
 
     /// 同 [`Self::resolve_pseudo`]，UTF-16 热路径零堆分配（回退同上）。
     pub fn resolve_pseudo_units(&self, units: &[u16]) -> Option<PseudoVarId> {
-        let mut buf = [0u8; 128];
-        if let Some(key) = uppercase_ascii_units(units, &mut buf) {
-            return self.pseudo_by_name.get(key).cloned();
-        }
-        self.resolve_pseudo(&String::from_utf16_lossy(units))
+        self.resolve_pseudo_units_index(units)
+            .and_then(|i| self.pseudo_list.get(i as usize).cloned())
     }
 
     /// 实存 def 的只读定义（供调用方查 rank/dims/typ；未知 id → `None`）。
@@ -185,51 +207,68 @@ impl SysVars {
     /// 读整数（严格）：类型不符 / 下标数不符 / 越界 / IsForbid / 只读约束均在
     /// 读路径触发；角色下标先于分量下标校验。
     pub fn read_int(&self, def: u32, idx: &[i64]) -> Result<i64, ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .read_int_def(def, idx)
-            .map_err(|fault| map_fault_at(name.as_deref(), "read_int", idx, fault))
+        match self.store.read_int_def(def, idx) {
+            Ok(v) => Ok(v),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "read_int", idx, f))
+            }
+        }
     }
 
     /// 写整数（严格）：类型 → 可写 → 下标（Kotlin `writeIntEntry`，`VariableStore.kt:1419-1453`）。
     pub fn write_int(&mut self, def: u32, idx: &[i64], v: i64) -> Result<(), ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .write_int_def(def, idx, v)
-            .map_err(|fault| map_fault_at(name.as_deref(), "write_int", idx, fault))
+        match self.store.write_int_def(def, idx, v) {
+            Ok(()) => Ok(()),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "write_int", idx, f))
+            }
+        }
     }
 
     /// 读字符串（严格）：返回 `ErbStr` 的独立句柄（内部为共享 `Rc`）。
     pub fn read_str(&self, def: u32, idx: &[i64]) -> Result<ErbStr, ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .read_str_def(def, idx)
-            .cloned()
-            .map_err(|fault| map_fault_at(name.as_deref(), "read_str", idx, fault))
+        match self.store.read_str_def(def, idx) {
+            Ok(v) => Ok(v.clone()),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "read_str", idx, f))
+            }
+        }
     }
 
     /// 写字符串（严格）：先校验类型/可写/下标再驻留入池（`VariableStore.kt:1456+`）。
     pub fn write_str(&mut self, def: u32, idx: &[i64], v: ErbStr) -> Result<(), ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .write_str_def(def, idx, &v)
-            .map_err(|fault| map_fault_at(name.as_deref(), "write_str", idx, fault))
+        match self.store.write_str_def(def, idx, &v) {
+            Ok(()) => Ok(()),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "write_str", idx, f))
+            }
+        }
     }
 
     /// 读浮点（严格）：仅 `Float*` lane；整数/字符串变量报「不是浮点变量」。
     pub fn read_real(&self, def: u32, idx: &[i64]) -> Result<ErbReal, ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .read_real_def(def, idx)
-            .map_err(|fault| map_fault_at(name.as_deref(), "read_real", idx, fault))
+        match self.store.read_real_def(def, idx) {
+            Ok(v) => Ok(v),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "read_real", idx, f))
+            }
+        }
     }
 
     /// 写浮点（严格）：仅可写 `Float*` lane；`RESULTF` 为 0 维标量。
     pub fn write_real(&mut self, def: u32, idx: &[i64], v: ErbReal) -> Result<(), ErbError> {
-        let name = self.store.def_by_id(def).map(|d| d.name.clone());
-        self.store
-            .write_real_def(def, idx, v)
-            .map_err(|fault| map_fault_at(name.as_deref(), "write_real", idx, fault))
+        match self.store.write_real_def(def, idx, v) {
+            Ok(()) => Ok(()),
+            Err(f) => {
+                let name = self.store.def_by_id(def).map(|d| d.name.as_str());
+                Err(map_fault_at(name, "write_real", idx, f))
+            }
+        }
     }
 
     /// 批量写整数（Kotlin `VariableStore.setValues` 的 registry 路径）：

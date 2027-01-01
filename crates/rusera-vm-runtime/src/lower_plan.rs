@@ -13,6 +13,7 @@ use crate::invalid;
 use crate::scan_nodes;
 use crate::AdapterError;
 use crate::BootMeta;
+use crate::ExprLookup;
 use crate::ExprNode;
 use crate::FunctionLookup;
 use crate::GlobalPlan;
@@ -29,8 +30,8 @@ use crate::VarType;
 
 /// 两路共享规划结果。所有向量/表为本次规划唯一 owned 实例；调用方按值接管。
 pub(crate) struct LowerProgramPlan<'p, 'm> {
-    pub(crate) epool: &'p [ExprNode],
-    pub(crate) sarena: &'p [ExprNode],
+    pub(crate) epool: ExprLookup<'p>,
+    pub(crate) sarena: ExprLookup<'p>,
     pub(crate) sstr: StrLookup<'p>,
     pub(crate) stmts: StmtLookup<'p>,
     pub(crate) tbase: u32,
@@ -116,6 +117,7 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
     meta: Option<&'m BootMeta>,
     global_plan_override: Option<GlobalPlan>,
     mapped: Option<&'t rusera_vm_ir::MappedStmtPool>,
+    mapped_expr: Option<&'t rusera_vm_ir::MappedExprPool>,
 ) -> Result<LowerProgramPlan<'p, 'm>, AdapterError> {
     let code_len_usize = prog.code.len();
     if code_len_usize > u32::MAX as usize {
@@ -125,43 +127,58 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
 
     // 1. 静态预扫描 + 借用视图（零拷贝）。
     let mut scan = Scan::default();
-    let epool: &[ExprNode] = match prog.exprs.as_ref() {
+    let epool: ExprLookup<'p> = match prog.exprs.as_ref() {
         Some(ep) => {
-            scan_nodes(&ep.nodes, &mut scan);
-            ep.nodes.as_slice()
+            if let Some(me) = mapped_expr {
+                let (max_local, any_local, max_result, max_count, any_count) =
+                    me.expr_scan_metrics();
+                scan.any_local |= any_local;
+                scan.max_local = scan.max_local.max(max_local);
+                scan.max_result = scan.max_result.max(max_result);
+                scan.any_count |= any_count;
+                scan.max_count = scan.max_count.max(max_count);
+                ExprLookup::Absent
+            } else {
+                scan_nodes(&ep.nodes, &mut scan);
+                ExprLookup::Slice(ep.nodes.as_slice())
+            }
         }
-        None => &[],
+        None => ExprLookup::Absent,
     };
-    let (sarena, sstr, stmts_view): (&[ExprNode], StrLookup<'p>, StmtLookup<'p>) =
+    let (sarena, sstr, stmts_view): (ExprLookup<'p>, StrLookup<'p>, StmtLookup<'p>) =
         match prog.stmts.as_ref() {
             Some(sp) => {
-                scan_nodes(&sp.nodes, &mut scan);
                 if let Some(m) = mapped {
+                    // 极简壳：段 3 节点不常驻，预扫描指标由 MappedStmtPool 构建期一次流式算出；
+                    // 每函数降级时按本地语句解码局部节点 arena（见 lazy::lower_body）。
+                    let (max_local, any_local, max_result, max_count, any_count) =
+                        m.stmt_scan_metrics();
+                    scan.any_local |= any_local;
+                    scan.max_local = scan.max_local.max(max_local);
+                    scan.max_result = scan.max_result.max(max_result);
+                    scan.any_count |= any_count;
+                    scan.max_count = scan.max_count.max(max_count);
                     scan.max_return = scan.max_return.max(scan_max_return_mapped(m)?);
+                    (
+                        ExprLookup::Absent,
+                        StrLookup::Slice(&[]),
+                        StmtLookup::Absent,
+                    )
                 } else {
+                    scan_nodes(&sp.nodes, &mut scan);
                     for st in &sp.stmts {
                         if let StmtBody::Returns(v) = &st.body {
                             scan.max_return = scan.max_return.max(v.len() as u32);
                         }
                     }
-                }
-                if mapped.is_some() {
-                    // mmap 语句池由 LazyState 按函数解码；规划只借用 arena 节点做扫描。
-                    // eager 从不会传 mapped；lazy 不消费此占位视图，避免把短借用塞进返回类型。
                     (
-                        sp.nodes.as_slice(),
-                        StrLookup::Slice(&[]),
-                        StmtLookup::Absent,
-                    )
-                } else {
-                    (
-                        sp.nodes.as_slice(),
+                        ExprLookup::Slice(sp.nodes.as_slice()),
                         StrLookup::Slice(sp.strings.as_slice()),
                         StmtLookup::Pool(sp.stmts.as_slice()),
                     )
                 }
             }
-            None => (&[], StrLookup::Slice(&[]), StmtLookup::Absent),
+            None => (ExprLookup::Absent, StrLookup::Slice(&[]), StmtLookup::Absent),
         };
 
     // 2. 槽位基础布局与函数 PC 区间/owner。

@@ -1758,6 +1758,10 @@ mod str_port_utf16_tests {
             ref_len: 0,
             float_base: 0,
             float_len: 0,
+            const_int_lo: 0,
+            const_int_hi: 0,
+            const_str_lo: 0,
+            const_str_hi: 0,
         });
         exec.locals_str = vec![hi.clone(), lo.clone()];
         exec.args_str = vec![lo.clone(), mixed.clone()];

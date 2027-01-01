@@ -1,5 +1,6 @@
 // 由 expr.rs 按职责拆出的 KernelExec 方法；共享上下文仍由父模块提供。
 use super::*;
+use crate::vm::SYS_PSEUDO_TAG;
 
 impl<S: FlatStmtSource> KernelExec<S> {
     // ---- A2：系统变量引用（`rusera-vm-store` 实存 def / 伪变量）----
@@ -35,6 +36,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
 
     /// 求值单个系统变量下标表达式，必须为整数（Kotlin `getIntValue`）。
     pub(crate) fn eval_sys_index(&mut self, e: ExprIdx) -> Result<i64, ErbError> {
+        let max = self.cfg().max_expr_depth;
+        if let Ok(v) = self.eval_int_fast(e, 0, max) {
+            return Ok(v);
+        }
         match self.eval_value(e)? {
             Value::Int(x) => Ok(x),
             _ => Err(self.exec_error(
@@ -252,8 +257,35 @@ impl<S: FlatStmtSource> KernelExec<S> {
         self.sync_count_legacy_mirror();
     }
 
+    #[inline]
+    fn sys_rec_cache_get(&self, rec: u32) -> u32 {
+        self.sys_rec_cache.get(rec as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn sys_rec_cache_put(&mut self, rec: u32, v: u32) {
+        if let Some(slot) = self.sys_rec_cache.get_mut(rec as usize) {
+            *slot = v;
+        }
+    }
+
     pub(crate) fn read_sys_int(&mut self, rec: u32) -> Result<i64, ErbError> {
         let idx = self.sys_ref_indices_read(rec)?;
+        let cached = self.sys_rec_cache_get(rec);
+        if cached != 0 && (cached & SYS_PSEUDO_TAG) == 0 {
+            let id = cached - 1;
+            if self.sys.def(id).map(|d| d.typ) == Some(VarType::Int) {
+                return self.read_int_sys_def(id, idx.as_slice());
+            }
+        } else if (cached & SYS_PSEUDO_TAG) != 0 {
+            let pidx = cached & !SYS_PSEUDO_TAG;
+            let is_int = self.sys.pseudo_at(pidx).map(|p| p.is_int()).unwrap_or(false);
+            if is_int {
+                if let Some(p) = self.sys.pseudo_at(pidx).cloned() {
+                    return self.sys_pseudo_int(&p, idx.as_slice());
+                }
+            }
+        }
         let units = self.sys_name_units(rec)?;
         if let Some(id) = self.sys.resolve_units(units) {
             let Some((typ, _rank)) = self.sys.def(id).map(|d| (d.typ, d.rank)) else {
@@ -262,12 +294,18 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if typ != VarType::Int {
                 return Err(self.code_error(&format!("变量 {} 不是整数变量", String::from_utf16_lossy(units))));
             }
+            self.sys_rec_cache_put(rec, id + 1);
             return self.read_int_sys_def(id, idx.as_slice());
         }
-        if let Some(p) = self.sys.resolve_pseudo_units(units) {
-            if !p.is_int() {
+        if let Some(pidx) = self.sys.resolve_pseudo_units_index(units) {
+            let is_int = self.sys.pseudo_at(pidx).map(|p| p.is_int()).unwrap_or(false);
+            if !is_int {
                 return Err(self.code_error(&format!("变量 {} 不是整数变量", String::from_utf16_lossy(units))));
             }
+            self.sys_rec_cache_put(rec, SYS_PSEUDO_TAG | pidx);
+            let Some(p) = self.sys.pseudo_at(pidx).cloned() else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
+            };
             return self.sys_pseudo_int(&p, idx.as_slice());
         }
         Err(self.code_error(&format!("unknown system variable `{}`", String::from_utf16_lossy(units))))
@@ -275,6 +313,21 @@ impl<S: FlatStmtSource> KernelExec<S> {
 
     pub(crate) fn read_sys_str(&mut self, rec: u32) -> Result<ErbStr, ErbError> {
         let idx = self.sys_ref_indices_read(rec)?;
+        let cached = self.sys_rec_cache_get(rec);
+        if cached != 0 && (cached & SYS_PSEUDO_TAG) == 0 {
+            let id = cached - 1;
+            if self.sys.def(id).map(|d| d.typ) == Some(VarType::Str) {
+                return self.sys.read_str(id, idx.as_slice());
+            }
+        } else if (cached & SYS_PSEUDO_TAG) != 0 {
+            let pidx = cached & !SYS_PSEUDO_TAG;
+            let is_str = self.sys.pseudo_at(pidx).map(|p| p.is_str()).unwrap_or(false);
+            if is_str {
+                if let Some(p) = self.sys.pseudo_at(pidx).cloned() {
+                    return self.sys_pseudo_str(&p);
+                }
+            }
+        }
         let units = self.sys_name_units(rec)?;
         if let Some(id) = self.sys.resolve_units(units) {
             let Some(def) = self.sys.def(id) else {
@@ -283,37 +336,99 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if def.typ != VarType::Str {
                 return Err(self.code_error(&format!("变量 {} 不是字符串变量", String::from_utf16_lossy(units))));
             }
+            self.sys_rec_cache_put(rec, id + 1);
             return self.sys.read_str(id, idx.as_slice());
         }
-        if let Some(p) = self.sys.resolve_pseudo_units(units) {
-            if !p.is_str() {
+        if let Some(pidx) = self.sys.resolve_pseudo_units_index(units) {
+            let is_str = self.sys.pseudo_at(pidx).map(|p| p.is_str()).unwrap_or(false);
+            if !is_str {
                 return Err(self.code_error(&format!("变量 {} 不是字符串变量", String::from_utf16_lossy(units))));
             }
+            self.sys_rec_cache_put(rec, SYS_PSEUDO_TAG | pidx);
+            let Some(p) = self.sys.pseudo_at(pidx).cloned() else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
+            };
             return self.sys_pseudo_str(&p);
         }
         Err(self.code_error(&format!("unknown system variable `{}`", String::from_utf16_lossy(units))))
     }
 
     pub(crate) fn write_sys_int(&mut self, rec: u32, v: i64) -> Result<(), ErbError> {
-        let (name, idx) = self.sys_ref(rec)?;
-        if let Some(id) = self.sys.resolve(&name) {
+        let idx = self.sys_ref_indices_read(rec)?;
+        let cached = self.sys_rec_cache_get(rec);
+        if cached != 0 && (cached & SYS_PSEUDO_TAG) == 0 {
+            let id = cached - 1;
+            if self.sys.def(id).map(|d| d.typ) == Some(VarType::Int) {
+                return self.write_int_sys_def(id, idx.as_slice(), v);
+            }
+        } else if (cached & SYS_PSEUDO_TAG) != 0 {
+            let pidx = cached & !SYS_PSEUDO_TAG;
+            if let Some(p) = self.sys.pseudo_at(pidx).cloned() {
+                return Err(self.code_error(&format!("变量 {} 不能赋值", p.name())));
+            }
+        }
+        let units = self.sys_name_units(rec)?;
+        if let Some(id) = self.sys.resolve_units(units) {
             let Some(typ) = self.sys.def(id).map(|d| d.typ) else {
                 return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
             };
             if typ != VarType::Int {
-                return Err(self.code_error(&format!("变量 {name} 不是整数变量")));
+                return Err(self.code_error(&format!("变量 {} 不是整数变量", String::from_utf16_lossy(units))));
             }
-            return self.write_int_sys_def(id, &idx, v);
+            self.sys_rec_cache_put(rec, id + 1);
+            return self.write_int_sys_def(id, idx.as_slice(), v);
         }
-        if let Some(p) = self.sys.resolve_pseudo(&name) {
-            return Err(self.code_error(&format!("变量 {} 不能赋值", p.name())));
+        if let Some(pidx) = self.sys.resolve_pseudo_units_index(units) {
+            self.sys_rec_cache_put(rec, SYS_PSEUDO_TAG | pidx);
+            if let Some(p) = self.sys.pseudo_at(pidx).cloned() {
+                return Err(self.code_error(&format!("变量 {} 不能赋值", p.name())));
+            }
+            return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
         }
-        Err(self.code_error(&format!("unknown system variable `{name}`")))
+        Err(self.code_error(&format!("unknown system variable `{}`", String::from_utf16_lossy(units))))
     }
 
     pub(crate) fn write_sys_str(&mut self, rec: u32, s: ErbStr) -> Result<(), ErbError> {
-        let (name, idx) = self.sys_ref(rec)?;
-        self.write_sys_str_at(&name, &idx, s)
+        let idx = self.sys_ref_indices_read(rec)?;
+        let cached = self.sys_rec_cache_get(rec);
+        if cached != 0 && (cached & SYS_PSEUDO_TAG) == 0 {
+            let id = cached - 1;
+            if self.sys.def(id).map(|d| d.typ) == Some(VarType::Str) {
+                return self.sys.write_str(id, idx.as_slice(), s);
+            }
+        } else if (cached & SYS_PSEUDO_TAG) != 0 {
+            let pidx = cached & !SYS_PSEUDO_TAG;
+            if let Some(p) = self.sys.pseudo_at(pidx) {
+                if p.name() == "WINDOW_TITLE" {
+                    self.window_title = s;
+                    return Ok(());
+                }
+                return Err(self.code_error(&format!("变量 {} 不能赋值", p.name())));
+            }
+        }
+        let units = self.sys_name_units(rec)?;
+        if let Some(id) = self.sys.resolve_units(units) {
+            let Some(typ) = self.sys.def(id).map(|d| d.typ) else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
+            };
+            if typ != VarType::Str {
+                return Err(self.code_error(&format!("变量 {} 不是字符串变量", String::from_utf16_lossy(units))));
+            }
+            self.sys_rec_cache_put(rec, id + 1);
+            return self.sys.write_str(id, idx.as_slice(), s);
+        }
+        if let Some(pidx) = self.sys.resolve_pseudo_units_index(units) {
+            self.sys_rec_cache_put(rec, SYS_PSEUDO_TAG | pidx);
+            let Some(p) = self.sys.pseudo_at(pidx).cloned() else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "system variable definition missing"));
+            };
+            if p.name() == "WINDOW_TITLE" {
+                self.window_title = s;
+                return Ok(());
+            }
+            return Err(self.code_error(&format!("变量 {} 不能赋值", p.name())));
+        }
+        Err(self.code_error(&format!("unknown system variable `{}`", String::from_utf16_lossy(units))))
     }
 
     /// B7：SPLIT 写入系统字符串数组的第 `elem` 个元素——在记录基下标末维上递增

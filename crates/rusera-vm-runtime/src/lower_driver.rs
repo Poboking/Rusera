@@ -1016,7 +1016,7 @@ pub(super) fn lower_program_inner<'a>(
         sys_names,
         func_by_upper,
         lookup,
-    } = plan_lowering(prog, meta, global_plan_override, None)?;
+    } = plan_lowering(prog, meta, global_plan_override, None, None)?;
     let private = &private;
     let pc_owner = pc_owner.as_slice();
     let global_plan = &global_plan;

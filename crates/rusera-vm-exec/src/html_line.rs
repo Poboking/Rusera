@@ -68,23 +68,130 @@ pub(crate) fn split_html_display_lines(units: &[u16]) -> Vec<Vec<u16>> {
     splitter.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Br,
+    P,
+    Nobr,
+    Font,
+    B,
+    I,
+    U,
+    S,
+    Button,
+    Nonbutton,
+    Clearbutton,
+    Other,
+}
+
+impl TagKind {
+    #[inline]
+    fn ascii_name(self) -> &'static [u8] {
+        match self {
+            TagKind::Br => b"br",
+            TagKind::P => b"p",
+            TagKind::Nobr => b"nobr",
+            TagKind::Font => b"font",
+            TagKind::B => b"b",
+            TagKind::I => b"i",
+            TagKind::U => b"u",
+            TagKind::S => b"s",
+            TagKind::Button => b"button",
+            TagKind::Nonbutton => b"nonbutton",
+            TagKind::Clearbutton => b"clearbutton",
+            TagKind::Other => b"",
+        }
+    }
+
+    #[inline]
+    fn is_style(self) -> bool {
+        matches!(
+            self,
+            TagKind::Font
+                | TagKind::B
+                | TagKind::I
+                | TagKind::U
+                | TagKind::S
+                | TagKind::Button
+                | TagKind::Nonbutton
+                | TagKind::Clearbutton
+        )
+    }
+}
+
+#[inline]
+fn ascii_ci_eq(units: &[u16], name: &[u8]) -> bool {
+    units.len() == name.len()
+        && units.iter().zip(name).all(|(&u, &b)| {
+            u < 0x80 && (u as u8).eq_ignore_ascii_case(&b)
+        })
+}
+
+/// 取 HTML 标签种类（大小写不敏感，零分配）；`tag` 含首尾 `<` `>`，支持 `</name>`。
+#[inline]
+fn html_tag_kind(tag: &[u16]) -> TagKind {
+    let mut i = 1usize;
+    if tag.get(i) == Some(&('/' as u16)) {
+        i += 1;
+    }
+    let start = i;
+    while i < tag.len() {
+        let c = tag[i];
+        let is_ws = c == ' ' as u16
+            || c == '\t' as u16
+            || c == '\n' as u16
+            || c == '\r' as u16
+            || c == 0x0C
+            || c == 0x0B;
+        if c == '>' as u16 || c == '/' as u16 || is_ws {
+            break;
+        }
+        i += 1;
+    }
+    if start == i {
+        return TagKind::Other;
+    }
+    let name = &tag[start..i];
+    for kind in [
+        TagKind::Nonbutton,
+        TagKind::Clearbutton,
+        TagKind::Button,
+        TagKind::Nobr,
+        TagKind::Font,
+        TagKind::Br,
+        TagKind::P,
+        TagKind::B,
+        TagKind::I,
+        TagKind::U,
+        TagKind::S,
+    ] {
+        if ascii_ci_eq(name, kind.ascii_name()) {
+            return kind;
+        }
+    }
+    TagKind::Other
+}
+
 /// [`split_html_display_lines`] 的逐行切分状态（p/nobr 与开放样式标签串级）。
-struct HtmlLineSplitter {
+///
+/// 标签只记录在输入单元切片上的借用区间与种类，不为每个标签分配 `Vec<u16>`/`String`；
+/// DRAW_COLOREDMAP 单帧上千个 `<font color=...>` 标签的切行因此零标签级分配。
+struct HtmlLineSplitter<'a> {
     out: Vec<Vec<u16>>,
     /// 当前行正文（标签原文与文本逐单元累积）。
     cur: Vec<u16>,
     /// 当前行行首重放前缀（上一行落行时定格的 replay 集）。
     prefix: Vec<u16>,
     /// 活动 `<p ...>` 开标签原文（跨切行持久，闭标签不清值）。
-    replay_p: Option<Vec<u16>>,
+    replay_p: Option<&'a [u16]>,
     /// 活动 `<nobr>` 开标签原文。
-    replay_nobr: Option<Vec<u16>>,
+    replay_nobr: Option<&'a [u16]>,
     /// 开放的样式/按钮标签原文（开序），行尾逆序闭合、下行行首重放。
-    open_tags: Vec<Vec<u16>>,
+    open_tags: Vec<(&'a [u16], TagKind)>,
     saw_break: bool,
 }
 
-impl HtmlLineSplitter {
+impl<'a> HtmlLineSplitter<'a> {
     fn new() -> Self {
         Self {
             out: Vec::new(),
@@ -97,20 +204,18 @@ impl HtmlLineSplitter {
         }
     }
 
-    fn feed(&mut self, units: &[u16]) {
+    fn feed(&mut self, units: &'a [u16]) {
+        self.cur.reserve(units.len());
         let mut i = 0usize;
         while i < units.len() {
             let u = units[i];
             if u == '<' as u16 {
-                // 引号感知扫描到匹配 '>'，整个标签（含 `<` `>`）收入 tag。
-                let mut tag = Vec::new();
-                tag.push(u);
+                // 引号感知扫描到匹配 '>'，整个标签（含 `<` `>`）停留在输入切片上。
                 let mut j = i + 1;
                 let mut quote: Option<u16> = None;
                 let mut closed = false;
                 while j < units.len() {
                     let c = units[j];
-                    tag.push(c);
                     j += 1;
                     if let Some(q) = quote {
                         if c == q {
@@ -125,43 +230,42 @@ impl HtmlLineSplitter {
                 }
                 if !closed {
                     // 无 '>' 的孤立 '<'：宽容当文本（Kotlin parseHtmlTag 返回 null）。
-                    self.cur.extend_from_slice(&tag);
+                    self.cur.extend_from_slice(&units[i..j]);
                     i = j;
                     continue;
                 }
-                let name = html_tag_name(&tag);
+                let tag = &units[i..j];
+                let kind = html_tag_kind(tag);
                 let is_close = tag.get(1) == Some(&('/' as u16));
-                match name.as_deref() {
-                    Some("br") => {
+                match kind {
+                    TagKind::Br => {
                         // `<br>` 剥除并落行（空行也落，Kotlin br 的 null 分段语义）。
                         self.close_row();
                         self.saw_break = true;
                     }
-                    Some("p") if !is_close => {
-                        self.replay_p = Some(tag.clone());
-                        self.cur.extend_from_slice(&tag);
+                    TagKind::P if !is_close => {
+                        self.replay_p = Some(tag);
+                        self.cur.extend_from_slice(tag);
                     }
-                    Some("nobr") if !is_close => {
-                        self.replay_nobr = Some(tag.clone());
-                        self.cur.extend_from_slice(&tag);
+                    TagKind::Nobr if !is_close => {
+                        self.replay_nobr = Some(tag);
+                        self.cur.extend_from_slice(tag);
                     }
-                    Some("font" | "b" | "i" | "u" | "s" | "button" | "nonbutton" | "clearbutton") => {
+                    kind if kind.is_style() => {
                         if is_close {
-                            if let Some(pos) = self
-                                .open_tags
-                                .iter()
-                                .rposition(|t| html_tag_name(t).as_deref() == name.as_deref())
+                            if let Some(pos) =
+                                self.open_tags.iter().rposition(|(_, k)| *k == kind)
                             {
                                 self.open_tags.remove(pos);
                             }
                         } else {
-                            self.open_tags.push(tag.clone());
+                            self.open_tags.push((tag, kind));
                         }
-                        self.cur.extend_from_slice(&tag);
+                        self.cur.extend_from_slice(tag);
                     }
                     _ => {
                         // 其余标签（含 `</p>`/`</nobr>` 闭标签、img/shape/div/未知）原文保留。
-                        self.cur.extend_from_slice(&tag);
+                        self.cur.extend_from_slice(tag);
                     }
                 }
                 i = j;
@@ -184,67 +288,54 @@ impl HtmlLineSplitter {
 
     /// 落一行：`prefix + cur + 开放栈逆序闭合`，再为下一行算 replay 前缀。
     fn close_row(&mut self) {
-        let mut row = std::mem::take(&mut self.prefix);
+        let mut row = Vec::with_capacity(
+            self.prefix.len() + self.cur.len() + self.open_tags.len() * 8,
+        );
+        row.extend_from_slice(&self.prefix);
         row.extend_from_slice(&self.cur);
-        for tag in self.open_tags.iter().rev() {
-            if let Some(name) = html_tag_name(tag) {
-                let close: Vec<u16> = format!("</{name}>").encode_utf16().collect();
-                row.extend_from_slice(&close);
+        for (_, kind) in self.open_tags.iter().rev() {
+            let name = kind.ascii_name();
+            row.push(b'<' as u16);
+            row.push(b'/' as u16);
+            for &b in name {
+                row.push(b as u16);
             }
+            row.push(b'>' as u16);
         }
         self.out.push(row);
         self.cur.clear();
         // 下一行行首重放序与 Kotlin closeOne nextPrefix 一致：p → nobr → 开放标签原文。
-        let mut next = Vec::new();
-        if let Some(p) = &self.replay_p {
-            next.extend_from_slice(p);
+        self.prefix.clear();
+        if let Some(p) = self.replay_p {
+            self.prefix.extend_from_slice(p);
         }
-        if let Some(n) = &self.replay_nobr {
-            next.extend_from_slice(n);
+        if let Some(n) = self.replay_nobr {
+            self.prefix.extend_from_slice(n);
         }
-        for tag in &self.open_tags {
-            next.extend_from_slice(tag);
+        for (tag, _) in &self.open_tags {
+            self.prefix.extend_from_slice(tag);
         }
-        self.prefix = next;
     }
 
     fn finish(mut self) -> Vec<Vec<u16>> {
         // 尾行仅在有可见文本（剥标签后）或图形标签时落行；纯闭标签尾巴丢弃。
-        if !self.cur.is_empty() && (html_has_visible_text(&self.cur) || html_has_graphic_tag(&self.cur)) {
-            self.close_row();
+        if !self.cur.is_empty()
+            && (html_has_visible_text(&self.cur) || html_has_graphic_tag(&self.cur))
+        {
+            if self.out.is_empty()
+                && self.prefix.is_empty()
+                && self.replay_p.is_none()
+                && self.replay_nobr.is_none()
+                && self.open_tags.is_empty()
+            {
+                // 单行常见形态：直接把累积缓冲交给结果，省掉一次整行拷贝。
+                self.out.push(self.cur);
+            } else {
+                self.close_row();
+            }
         }
         self.out
     }
-}
-
-/// 取 HTML 标签名（小写）；`tag` 含首尾 `<` `>`，支持 `</name>`。
-fn html_tag_name(tag: &[u16]) -> Option<String> {
-    let mut i = 1usize;
-    if tag.get(i) == Some(&('/' as u16)) {
-        i += 1;
-    }
-    let start = i;
-    while i < tag.len() {
-        let c = tag[i];
-        let is_ws = c == ' ' as u16
-            || c == '\t' as u16
-            || c == '\n' as u16
-            || c == '\r' as u16
-            || c == 0x0C
-            || c == 0x0B;
-        if c == '>' as u16 || c == '/' as u16 || is_ws {
-            break;
-        }
-        i += 1;
-    }
-    if start == i {
-        return None;
-    }
-    let name: String = tag[start..i]
-        .iter()
-        .filter_map(|&u| char::from_u32(u as u32))
-        .collect();
-    Some(name.to_ascii_lowercase())
 }
 
 /// 剥掉标签后是否仍有文本单元（含空白；Kotlin `htmlVisibleText` 非空即保留）。
@@ -278,14 +369,25 @@ fn html_has_visible_text(units: &[u16]) -> bool {
     false
 }
 
-/// 尾行是否含 `<img`/`<shape` 图形标签（Kotlin `GRAPHIC_TAG_REGEX`）。
+/// 尾行是否含 `<img`/`<shape` 图形标签（Kotlin `GRAPHIC_TAG_REGEX`）；ASCII 大小写不敏感子串匹配。
 fn html_has_graphic_tag(units: &[u16]) -> bool {
-    let lower: String = units
-        .iter()
-        .filter_map(|&u| char::from_u32(u as u32))
-        .collect::<String>()
-        .to_ascii_lowercase();
-    lower.contains("<img") || lower.contains("<shape")
+    fn starts_with_ci(haystack: &[u16], needle: &[u8]) -> bool {
+        haystack.len() >= needle.len()
+            && haystack
+                .iter()
+                .take(needle.len())
+                .zip(needle)
+                .all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
+    }
+    for i in 0..units.len() {
+        if units[i] == '<' as u16 {
+            let tail = &units[i..];
+            if starts_with_ci(tail, b"<img") || starts_with_ci(tail, b"<shape") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -1377,7 +1377,7 @@ fn decode_inner<'a>(
     stmt_idx: Option<&VerifiedStmtIdx>,
     run_validate: bool,
 ) -> Result<Program<'a>, String> {
-    decode_inner_impl(bytes, stmt_idx, run_validate, false, None)
+    decode_inner_impl(bytes, stmt_idx, run_validate, false, None, false)
 }
 
 /// 运行期惰性壳解码：完整解码段 2/段 3 的**表达式节点区与根表**并做节点结构校验，
@@ -1388,7 +1388,7 @@ pub fn decode_lazy_shell<'a>(
     bytes: &'a [u8],
     stmt_idx: Option<&VerifiedStmtIdx>,
 ) -> Result<Program<'a>, String> {
-    decode_inner_impl(bytes, stmt_idx, true, true, None)
+    decode_inner_impl(bytes, stmt_idx, true, true, None, false)
 }
 
 /// 同 [`decode_lazy_shell`]，但段 5 指令流直接共享只读 mmap 快照（零拷贝，不复制 90 MB）。
@@ -1396,7 +1396,17 @@ pub(crate) fn decode_lazy_shell_shared<'a>(
     raw: &'a Arc<crate::image::AlignedBytes>,
     stmt_idx: Option<&VerifiedStmtIdx>,
 ) -> Result<Program<'a>, String> {
-    decode_inner_impl(raw.as_bytes(), stmt_idx, true, true, Some(raw))
+    decode_inner_impl(raw.as_bytes(), stmt_idx, true, true, Some(raw), false)
+}
+
+/// 极简惰性壳：同时跳过段 3 语句节点区的物化（节点按需由 `MappedStmtPool` 从只读快照解出）。
+/// 段 3 节点区的完整校验与 `LOCAL/RESULT/COUNT` 预扫描指标在 `MappedStmtPool` 构建期一次完成，
+/// 供 `Program` 壳与运行期按函数局部节点 arena 共享。
+pub(crate) fn decode_lazy_shell_compact_shared<'a>(
+    raw: &'a Arc<crate::image::AlignedBytes>,
+    stmt_idx: Option<&VerifiedStmtIdx>,
+) -> Result<Program<'a>, String> {
+    decode_inner_impl(raw.as_bytes(), stmt_idx, true, true, Some(raw), true)
 }
 
 fn decode_inner_impl<'a>(
@@ -1405,6 +1415,7 @@ fn decode_inner_impl<'a>(
     run_validate: bool,
     shell: bool,
     shared_raw: Option<&Arc<crate::image::AlignedBytes>>,
+    compact_stmt_nodes: bool,
 ) -> Result<Program<'a>, String> {
     let header = container::parse(bytes).map_err(|e| container::message_of(&e))?;
     let section_count = header.section_count as usize;
@@ -1443,9 +1454,9 @@ fn decode_inner_impl<'a>(
     let lanes = [0u8, 1u8];
     let parts = crate::pipeline::map_preserving_order(
         &lanes, 2, |_| (), |lane, _| match lane {
-            0 => if shell { exprs_body.map(read_expr_pool_shell).transpose() }
+            0 => if shell { exprs_body.map(|b| read_expr_pool_shell(b, compact_stmt_nodes)).transpose() }
                  else { exprs_body.map(read_expr_pool).transpose() }.map(PoolJob::Expr),
-            _ => stmts_body.map(|b| if shell { read_stmt_pool_shell(b) } else { read_stmt_pool(b, stmt_idx) })
+            _ => stmts_body.map(|b| if shell { read_stmt_pool_shell(b, compact_stmt_nodes) } else { read_stmt_pool(b, stmt_idx) })
                  .transpose().map(PoolJob::Stmt),
         },
     )?;
@@ -1461,7 +1472,9 @@ fn decode_inner_impl<'a>(
     let code: InstCode = match shared_raw {
         Some(raw) => {
             let count = code_shape(code_body)?;
-            let off = code_body.as_ptr() as usize - bytes.as_ptr() as usize;
+            // 段 5 body 以 u32 条数开头（4 字节），`Inst` 数组紧跟在计数之后；
+            // 漏掉 +4 会让 code[0] 错位成计数头，整段指令解码错位。
+            let off = code_body.as_ptr() as usize - bytes.as_ptr() as usize + 4;
             match InstCode::shared(Arc::clone(raw), off, count) {
                 Some(view) => view,
                 None => read_code(code_body)?.into(),
@@ -3297,10 +3310,33 @@ fn read_stmt_pool(body: &[u8], idx: Option<&VerifiedStmtIdx>) -> Result<StmtPool
 
 /// 壳模式段 2：借用局部串表 `Vec<&str>` 解出 owned 表达式节点后立刻释放串表，
 /// 池内 `strings` 留空（运行期表达式求值只读 `nodes`/`roots`，节点内字符串已 owned）。
-fn read_expr_pool_shell(body: &[u8]) -> Result<ExprPool, String> {
+fn read_expr_pool_shell(body: &[u8], compact: bool) -> Result<ExprPool, String> {
     let mut c = Cur::new(body);
     let node_count = c.u32()? as usize;
     let root_count = c.u32()? as usize;
+    if compact {
+        // 极简壳：节点区不物化、局部串不解码，仅保留根表（`_EVAL_*` 按根号查节点）；
+        // 节点区完整校验与预扫描指标由 `MappedExprPool` 构建期一次完成。
+        let roots_len = root_count
+            .checked_mul(4)
+            .ok_or_else(|| format!("段 2 根表条数 {root_count} × 4 溢出"))?;
+        let roots_start = body
+            .len()
+            .checked_sub(roots_len)
+            .ok_or_else(|| format!("段 2 长度 {} 装不下根表 {roots_len} 字节", body.len()))?;
+        if roots_start < 8 {
+            return Err(format!("段 2 根表起点 {roots_start} 落在头部内"));
+        }
+        let mut rc = Cur { b: body, at: roots_start };
+        let mut roots = Vec::with_capacity(root_count);
+        for _ in 0..root_count {
+            roots.push(rc.u32()?);
+        }
+        if !rc.rest().is_empty() {
+            return Err(format!("段 2 尾部多出 {} 字节", rc.rest().len()));
+        }
+        return Ok(ExprPool { strings: Vec::new(), nodes: Vec::new(), roots });
+    }
     let strs = read_string_table(&mut c)?;
     ensure_unique_pool_strings(&strs, "段 2")?;
     let roots_len = root_count
@@ -3371,7 +3407,20 @@ pub(crate) fn parse_stmt_pool_nodes(body: &[u8]) -> Result<(usize, Vec<ExprNode>
 
 /// 壳模式段 3：完整解码并校验表达式节点区，跳过 205 万条语句记录与 213 万串的堆物化。
 /// 语句记录的字节边界与逐条合法性由 `MappedStmtPool` 构建期核对、按需 `decode_stmt_slice` 复核。
-fn read_stmt_pool_shell(body: &[u8]) -> Result<StmtPool, String> {
+fn read_stmt_pool_shell(body: &[u8], compact: bool) -> Result<StmtPool, String> {
+    if compact {
+        // 极简壳：节点区与记录/串区都不物化；节点区完整校验与预扫描指标由
+        // MappedStmtPool 构建期一次完成（同一解析器 fail-closed）。
+        let (_node_count, stmt_count, at) = stmt_section_head(body)?;
+        if stmt_count > 0 && at >= body.len() {
+            return Err(format!(
+                "段 3 记录区边界异常：节点结束于 {}，段长 {}，声明语句数 {stmt_count}",
+                at,
+                body.len()
+            ));
+        }
+        return Ok(StmtPool { strings: Vec::new(), nodes: Vec::new(), stmts: Vec::new() });
+    }
     let (stmt_count, nodes, at) = parse_stmt_pool_nodes(body)?;
     if stmt_count > 0 && at >= body.len() {
         return Err(format!(
@@ -3383,6 +3432,245 @@ fn read_stmt_pool_shell(body: &[u8]) -> Result<StmtPool, String> {
     let pool = StmtPool { strings: Vec::new(), nodes, stmts: Vec::new() };
     pool.validate()?;
     Ok(pool)
+}
+
+/// 段 3 节点区分区索引（供 `MappedStmtPool` 构建零堆节点视图）。
+pub(crate) struct StmtNodeTableBuild {
+    /// 节点区起点相对段 3 段首的偏移。
+    pub(crate) node_off_in_section: usize,
+    /// `node_count + 1` 项，相对节点区起点；末项 = 节点区字节长。
+    pub(crate) node_offsets: Vec<u32>,
+    pub(crate) scan_max_local: u32,
+    pub(crate) scan_any_local: bool,
+    pub(crate) scan_max_result: u32,
+    pub(crate) scan_max_count: u32,
+    pub(crate) scan_any_count: bool,
+}
+
+/// 校验段 3 节点区并生成节点边界偏移表 + `LOCAL/RESULT/COUNT` 预扫描指标。
+///
+/// `section` 为从段 3 段首到节点区末尾（= 记录区起点）的字节切片；
+/// 解每个节点后立即释放，不常驻 `Vec<ExprNode>`；子节点下标严格 `< i` 与
+/// `parse_stmt_pool_nodes` 同判据，局部静态下标（`IntLiteral`）按需从节点区回读。
+pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild, String> {
+    let mut c = Cur::new(section);
+    let node_count = c.u32()? as usize;
+    let _stmt_count = c.u32()?;
+    let strs = read_string_table(&mut c)?;
+    ensure_unique_pool_strings(&strs, "段 3")?;
+    let node_start = c.at;
+    if node_count > section.len().saturating_sub(node_start) {
+        return Err(format!("段 3 节点数 {node_count} 超过节点区剩余字节"));
+    }
+    let mut offsets: Vec<u32> = Vec::with_capacity(node_count + 1);
+    offsets.push(0);
+    let mut children: Vec<u32> = Vec::new();
+    let mut scan_max_local = 0u32;
+    let mut scan_any_local = false;
+    let mut scan_max_result = 0u32;
+    let mut scan_max_count = 0u32;
+    let mut scan_any_count = false;
+    let max_static = 65_535i64;
+    for i in 0..node_count {
+        if c.at >= section.len() {
+            return Err(format!("段 3 第 {i}/{node_count} 个节点越过节点区末尾"));
+        }
+        let node = read_expr_node(&mut c, strs.len(), |idx| {
+            strs.get(idx).map(|s| (*s).to_string())
+        })
+        .map_err(|e| format!("段 3 第 {i}/{node_count} 个节点：{e}"))?;
+        if (c.at - node_start) > u32::MAX as usize {
+            return Err("段 3 节点区长度溢出 u32".to_string());
+        }
+        offsets.push((c.at - node_start) as u32);
+        node.child_indices_into(&mut children);
+        for &child in &children {
+            if child as usize >= i {
+                return Err(format!(
+                    "段 3 表达式节点 {i} 引用了不小于自身下标的子节点 {child}"
+                ));
+            }
+        }
+        if let ExprNode::VarRef { name, indices, .. } = &node {
+            // 与运行时 static_index 同口径：0 个下标取 0，1 个下标须为 IntLiteral 且在范围内。
+            let static_idx: Option<u32> = match indices.len() {
+                0 => Some(0),
+                1 => {
+                    let child = indices[0] as usize;
+                    if child < i && child + 1 < offsets.len() {
+                        let a = node_start + offsets[child] as usize;
+                        let b = node_start + offsets[child + 1] as usize;
+                        let mut cc = Cur::new(&section[a..b]);
+                        match read_expr_node(&mut cc, strs.len(), |idx| {
+                            strs.get(idx).map(|s| (*s).to_string())
+                        }) {
+                            Ok(ExprNode::IntLiteral { value, .. })
+                                if value >= 0 && value <= max_static =>
+                            {
+                                Some(value as u32)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(idx) = static_idx {
+                match name.as_str() {
+                    "LOCAL" | "LOCALS" => {
+                        scan_any_local = true;
+                        scan_max_local = scan_max_local.max(idx);
+                    }
+                    "RESULT" => scan_max_result = scan_max_result.max(idx),
+                    "COUNT" => {
+                        scan_any_count = true;
+                        scan_max_count = scan_max_count.max(idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if c.at != section.len() {
+        return Err(format!(
+            "段 3 节点区错位：读完 {node_count} 个节点在 {}，记录区应始于 {}",
+            c.at,
+            section.len()
+        ));
+    }
+    Ok(StmtNodeTableBuild {
+        node_off_in_section: node_start,
+        node_offsets: offsets,
+        scan_max_local,
+        scan_any_local,
+        scan_max_result,
+        scan_max_count,
+        scan_any_count,
+    })
+}
+
+/// 校验段 2 表达式节点区并生成节点边界偏移表 + `LOCAL/RESULT/COUNT` 预扫描指标。
+///
+/// `section` 为段 2 完整段体（`node_count | root_count | 串池 | 节点区 | 根表`）；
+/// 节点区终点 = 段尾 − 4×root_count。其余判据与 [`build_stmt_node_table`] 完全一致。
+pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild, String> {
+    let mut c = Cur::new(section);
+    let node_count = c.u32()? as usize;
+    let root_count = c.u32()? as usize;
+    let roots_len = root_count
+        .checked_mul(4)
+        .ok_or_else(|| format!("段 2 根表条数 {root_count} × 4 溢出"))?;
+    let node_end = section
+        .len()
+        .checked_sub(roots_len)
+        .ok_or_else(|| format!("段 2 长度 {} 装不下根表 {roots_len} 字节", section.len()))?;
+    let strs = read_string_table(&mut c)?;
+    ensure_unique_pool_strings(&strs, "段 2")?;
+    let node_start = c.at;
+    if node_start > node_end || node_count > node_end.saturating_sub(node_start) {
+        return Err(format!("段 2 节点数 {node_count} 超过节点区剩余字节"));
+    }
+    let mut offsets: Vec<u32> = Vec::with_capacity(node_count + 1);
+    offsets.push(0);
+    let mut children: Vec<u32> = Vec::new();
+    let mut scan_max_local = 0u32;
+    let mut scan_any_local = false;
+    let mut scan_max_result = 0u32;
+    let mut scan_max_count = 0u32;
+    let mut scan_any_count = false;
+    let max_static = 65_535i64;
+    for i in 0..node_count {
+        if c.at >= node_end {
+            return Err(format!("段 2 第 {i}/{node_count} 个节点越过节点区末尾"));
+        }
+        let node = read_expr_node(&mut c, strs.len(), |idx| {
+            strs.get(idx).map(|s| (*s).to_string())
+        })
+        .map_err(|e| format!("段 2 第 {i}/{node_count} 个节点：{e}"))?;
+        if c.at > node_end || (c.at - node_start) > u32::MAX as usize {
+            return Err(format!("段 2 表达式节点 {i} 越出节点区末尾 {node_end}"));
+        }
+        offsets.push((c.at - node_start) as u32);
+        node.child_indices_into(&mut children);
+        for &child in &children {
+            if child as usize >= i {
+                return Err(format!(
+                    "段 2 表达式节点 {i} 引用了不小于自身下标的子节点 {child}"
+                ));
+            }
+        }
+        if let ExprNode::VarRef { name, indices, .. } = &node {
+            let static_idx: Option<u32> = match indices.len() {
+                0 => Some(0),
+                1 => {
+                    let child = indices[0] as usize;
+                    if child < i && child + 1 < offsets.len() {
+                        let a = node_start + offsets[child] as usize;
+                        let b = node_start + offsets[child + 1] as usize;
+                        let mut cc = Cur::new(&section[a..b]);
+                        match read_expr_node(&mut cc, strs.len(), |idx| {
+                            strs.get(idx).map(|s| (*s).to_string())
+                        }) {
+                            Ok(ExprNode::IntLiteral { value, .. })
+                                if value >= 0 && value <= max_static =>
+                            {
+                                Some(value as u32)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(idx) = static_idx {
+                match name.as_str() {
+                    "LOCAL" | "LOCALS" => {
+                        scan_any_local = true;
+                        scan_max_local = scan_max_local.max(idx);
+                    }
+                    "RESULT" => scan_max_result = scan_max_result.max(idx),
+                    "COUNT" => {
+                        scan_any_count = true;
+                        scan_max_count = scan_max_count.max(idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if c.at != node_end {
+        return Err(format!(
+            "段 2 节点记录区错位：读完 {node_count} 个节点在 {}，根表应始于 {node_end}",
+            c.at
+        ));
+    }
+    Ok(StmtNodeTableBuild {
+        node_off_in_section: node_start,
+        node_offsets: offsets,
+        scan_max_local,
+        scan_any_local,
+        scan_max_result,
+        scan_max_count,
+        scan_any_count,
+    })
+}
+
+/// 从节点区切片解一条表达式节点（供 `MappedStmtPool::decode_node` 按需回读）。
+pub(crate) fn decode_expr_node_slice(
+    slice: &[u8],
+    strings_len: usize,
+    get_str: impl Fn(usize) -> Option<String>,
+) -> Result<ExprNode, String> {
+    let mut c = Cur::new(slice);
+    let node = read_expr_node(&mut c, strings_len, get_str)?;
+    if !c.rest().is_empty() {
+        return Err(format!("表达式节点尾部多出 {} 字节", c.rest().len()));
+    }
+    Ok(node)
 }
 
 fn read_cases(c: &mut Cur) -> Result<Vec<CaseItem>, String> {

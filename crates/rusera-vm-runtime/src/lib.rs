@@ -539,8 +539,8 @@ impl<'a> StmtLookup<'a> {
 struct LowerCode<'a> {
     prog: &'a Program<'a>,
     call_args: &'a [program::CallSite<'a>],
-    epool: &'a [ExprNode],
-    sarena: &'a [ExprNode],
+    epool: ExprLookup<'a>,
+    sarena: ExprLookup<'a>,
     sstr: StrLookup<'a>,
     stmts: StmtLookup<'a>,
     code_len: u32,

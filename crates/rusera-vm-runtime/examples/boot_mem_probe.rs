@@ -190,29 +190,30 @@ fn main() {
     } else {
         let t = Instant::now();
         let m = image.mapped_stmt_pool().expect("mapped_stmt_pool");
+        let me = image.mapped_expr_pool().expect("mapped_expr_pool");
         let t_pool = t.elapsed().as_millis();
-        let pool_heap = m.owned_heap_bytes();
+        let pool_heap = m.owned_heap_bytes() + me.owned_heap_bytes();
         let (_, pf_pool, _) = mem();
         let t = Instant::now();
-        let prog = image.decoded_lazy_shell().expect("shell");
+        let prog = image.decoded_lazy_shell_compact().expect("shell");
         assert!(prog.stmts.as_ref().is_none_or(|sp| sp.stmts.is_empty()));
         let t_shell = t.elapsed().as_millis();
         let (_, pf_shell, _) = mem();
         let t = Instant::now();
         let prog_owned = prog.into_owned();
-        let ad = rusera_vm_runtime::AdaptedImage::from_shell_owned(
+        let ad = rusera_vm_runtime::AdaptedImage::from_shell_owned_with_expr(
             &image,
             prog_owned,
             rusera_vm_runtime::GlobalPlan::default(),
             std::sync::Arc::new(m),
+            Some(std::sync::Arc::new(me)),
         )
         .expect("from_shell_owned(new)");
         let t_boot = t.elapsed().as_millis();
         let (_, pf_boot, _) = mem();
         println!(
             "pool_offsets_heap_bytes={pool_heap} ({:.2} MiB)",
-            mib_u(pool_heap)
-        );
+            mib_u(pool_heap)        );
         (
             ad,
             t_pool,

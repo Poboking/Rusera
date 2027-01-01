@@ -31,6 +31,7 @@ use rusera_vm_exec::{
     CallError, ConsoleChunk as ExecConsoleChunk, ConsoleDelta, ExecConfig, ExecStats, KernelExec,
     PrintKind, ProgramBuilder, StepOutcome, WaitSpec, YieldKind,
 };
+#[cfg(test)]
 use rusera_vm_host::host_logic::console_model::ConsoleDisplayLine as CachedDisplayLine;
 use rusera_vm_input::event::{
     ElementState as VmElementState, InputEvent as VmInputEvent, KeyEvent, MouseButton, TouchPhase,
@@ -103,17 +104,14 @@ pub struct RuseraKernel {
 
 /// `SessionDisplay` 编码缓存：命中判据是**确定性精确相等**（不依赖哈希值相等）。
 ///
-/// 正确性依据：缓存保存整行值的快照并逐字段 `==`，不依赖“已入表行永不原地修改”的外部约定；
-/// 即使行被原地改写且 serial 不变也会失效。`pending`（可原地增长）、`options`、`style`
-/// 与所有回复标量字段同样按值精确比较。跨 `SessionLoad`/快照恢复时缓存整体清空。
+/// 正确性依据：`sink_rev` 是 `LineBufferConsole` 的可见状态修订号，任何影响显示的行表 /
+/// published / pending / options / style / 世代 / 宽度 / 帧门变更都会推进它（wrapping），
+/// 因此一次 `==` 即等价于旧实现对整表逐字段比较，且不再为缓存深克隆整表/选项/样式。
+/// `text_box` 与 VM 回复标量字段仍按值精确比较。跨 `SessionLoad`/快照恢复时缓存整体清空。
 pub struct DisplayCache {
     encoded_env: w::PageBuf,
     text_box_text: String,
-    lines: Vec<CachedDisplayLine>,
-    deleted_lines: u64,
-    pending: Option<rusera_vm_host::host_logic::console_model::ConsoleDisplayLine>,
-    options: Vec<rusera_vm_host::host_logic::console_model::ConsoleOptionSnapshot>,
-    style: rusera_vm_host::host_logic::console_sink::ConsoleStyleState,
+    sink_rev: u64,
     generation: i64,
     width: i32,
     state: u8,
@@ -1634,6 +1632,7 @@ fn wire_deadline(now_ms: u64, timeout_ms: u64) -> u64 {
     now_ms.saturating_add(timeout_ms)
 }
 
+#[cfg(test)]
 fn cached_lines_equal(cached: &[CachedDisplayLine], current: &[CachedDisplayLine]) -> bool {
     cached == current
 }
@@ -1742,6 +1741,7 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
     // 帧门开（Normal / 输入等待直通）：发当前活表 + 在途续行；帧门关（REDRAW 0 冻结段）：
     // 只发帧门已发布快照 published（与 Kotlin publishedLines 快照口径一致），绝不外发
     // CLEARLINE 后的半页活表与在途 pending（C# EmueraConsole.cs:1805-1806）。
+    let sink_rev = sink.revision();
     let gate_open = sink.frame_gate().is_open();
     let lines_src = if gate_open {
         sink.lines_slice()
@@ -1822,14 +1822,10 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
     let fore_color = wire_rgb(style.fore);
     let back_color = wire_rgb(style.back);
 
-    // 精确命中检查（零 Vec 分配）：全部字段逐一相等才复用编码字节。
+    // 修订号命中检查（O(1)，零 Vec 分配、零整表比较）：sink 任一可见变更都会推进修订号。
     if let Some(c) = h.display_cache.as_ref() {
-        if cached_lines_equal(&c.lines, lines_src)
+        if c.sink_rev == sink_rev
             && c.text_box_text == text_box_str
-            && c.deleted_lines == deleted_lines
-            && c.pending.as_ref() == pending_src
-            && c.options.as_slice() == options_src
-            && c.style == *style
             && c.generation == generation
             && c.width == width
             && c.state == st.state
@@ -1914,11 +1910,7 @@ fn session_display(h: &mut RuseraKernel) -> DispatchResult {
             h.display_cache = Some(DisplayCache {
                 encoded_env,
                 text_box_text: text_box_str,
-                lines: lines_src.to_vec(),
-                deleted_lines,
-                pending: pending_src.cloned(),
-                options: options_src.to_vec(),
-                style: style.clone(),
+                sink_rev,
                 generation,
                 width,
                 state: st.state,

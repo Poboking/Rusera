@@ -80,6 +80,9 @@ pub struct HostConsole {
     /// 待下一枚 Text 块消费的原始 HTML 行（`project_html_line_raw` 登记，`console_emit_chunk`
     /// 命中后以 `SegmentKind::Html` 入 sink，供 Kotlin `HtmlRunFlatten` 保留布局）。
     pending_html_raw: Option<(String, LineAlign)>,
+    /// 为真表示 `pending_html_raw` 由 `project_html_line_raw_owned` 登记，紧随的 Text 块
+    /// 即该原始 HTML 行（同一次同步 `emit_text`）；`console_emit_chunk_erb` 直接消费，无需比较。
+    pending_html_trust: bool,
     /// `<clearbutton>` 跨行串级状态（`extractHtmlOptions` 入参）。
     html_clear: ClearButtonScan,
     /// 按钮源编号身份表（跨行重放时同一开标签归同号）。
@@ -103,6 +106,7 @@ impl Default for HostConsole {
             chara_display: Arc::new(Mutex::new(CharaDisplayStore::default())),
             latest_html: Vec::new(),
             pending_html_raw: None,
+            pending_html_trust: false,
             html_clear: ClearButtonScan::default(),
             html_sources: Vec::new(),
             html_next_group: 0,
@@ -373,7 +377,43 @@ impl HostConsole {
     pub fn project_html_line_raw(&mut self, raw: &str) -> HtmlLineProjection {
         let projection = self.project_html_line(raw);
         self.pending_html_raw = Some((raw.to_string(), projection.align));
+        self.pending_html_trust = false;
         projection
+    }
+
+    /// 热路径版 [`Self::project_html_line_raw`]：投影直接移入 `latest_html`，不再整份克隆
+    /// （可见文本/按钮/图片表逐行克隆在动画地图每帧数十行时是显著分配源）。
+    pub fn project_html_line_raw_in_place(&mut self, raw: &str) -> LineAlign {
+        let align = self.project_html_line_in_place(raw);
+        self.pending_html_raw = Some((raw.to_string(), align));
+        self.pending_html_trust = false;
+        align
+    }
+
+    /// `project_html_line_raw_in_place` 的零复制版：调用方交出原始 HTML 行 `String`，
+    /// 投影计算后所有权暂存在控制台，紧随的 Text 块（`console_emit_chunk_erb`）直接
+    /// 移入 sink 段，省去第二次整行复制与后续比较。
+    pub fn project_html_line_raw_owned(&mut self, raw: String) -> LineAlign {
+        let align = self.project_html_line_in_place(&raw);
+        self.pending_html_raw = Some((raw, align));
+        self.pending_html_trust = true;
+        align
+    }
+
+    fn project_html_line_in_place(&mut self, raw: &str) -> LineAlign {
+        let projection = project_html_line(
+            raw,
+            &mut self.html_clear,
+            &mut self.html_sources,
+            &mut self.html_next_group,
+        );
+        for opt in &projection.buttons {
+            self.sink.push_html_option(opt);
+        }
+        self.sink.push_html_images(&projection.images);
+        let align = projection.align;
+        self.latest_html.push(projection);
+        align
     }
 
     /// 输入等待入口推进按钮世代（`new_button_generation`）。
@@ -611,6 +651,76 @@ impl ConsolePort for HostConsole {
                 self.sink.print_button(text, value)
             }
             ConsolePrintKind::Error => self.sink.print_plain_line(text),
+        }
+    }
+
+    fn console_emit_chunk_erb(
+        &mut self,
+        kind: ConsolePrintKind,
+        text: &ErbStr,
+        fore: Option<[u8; 3]>,
+        back: Option<[u8; 3]>,
+        font_style: i32,
+        font_face: &ErbStr,
+        button_int: Option<i64>,
+        button_str: &str,
+    ) {
+        let rgb = |c: [u8; 3]| ((c[0] as i32) << 16) | ((c[1] as i32) << 8) | (c[2] as i32);
+        self.sink.set_fore(fore.map(rgb));
+        self.sink.set_back(back.map(rgb));
+        self.sink.set_bold(font_style & 1 != 0);
+        self.sink.set_italic(font_style & 2 != 0);
+        self.sink.set_strike(font_style & 4 != 0);
+        self.sink.set_underline(font_style & 8 != 0);
+        let face_owned = if font_face.is_empty() {
+            None
+        } else {
+            Some(font_face.to_string())
+        };
+        let effective_font = match face_owned.as_deref() {
+            Some(f) => f,
+            None => {
+                if self.default_font_name.is_empty() {
+                    DEFAULT_FONT_NAME
+                } else {
+                    self.default_font_name.as_str()
+                }
+            }
+        };
+        self.sink.set_font_name(effective_font);
+        match kind {
+            ConsolePrintKind::Text => {
+                if let Some((raw, align)) = self.pending_html_raw.take() {
+                    if self.pending_html_trust {
+                        self.pending_html_trust = false;
+                        self.sink.print_html_owned(raw, align);
+                        return;
+                    }
+                    let text_s = text.to_string();
+                    if raw == text_s {
+                        self.sink.print_html_owned(raw, align);
+                    } else {
+                        self.pending_html_raw = Some((raw, align));
+                        self.sink.print(&text_s);
+                    }
+                } else {
+                    self.sink.print(&text.to_string());
+                }
+            }
+            ConsolePrintKind::Newline => self.sink.new_line(),
+            ConsolePrintKind::Button => {
+                let text_s = text.to_string();
+                let value = match button_int {
+                    Some(v) => ButtonValue::Int(v),
+                    None => ButtonValue::Str(if button_str.is_empty() {
+                        text_s.clone()
+                    } else {
+                        button_str.to_string()
+                    }),
+                };
+                self.sink.print_button(&text_s, value);
+            }
+            ConsolePrintKind::Error => self.sink.print_plain_line(&text.to_string()),
         }
     }
 

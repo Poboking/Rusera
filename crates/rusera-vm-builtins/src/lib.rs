@@ -10,7 +10,7 @@ pub mod pure;
 pub mod stateful;
 
 pub use pure::{
-    builtin_row, check_arity, handler_group, invoke_named, invoke_pure,
-    invoke_pure_with_warnings, resolve_id, supported_ids, table_coverage, PureGroup,
+    builtin_row, check_arity, dump_pure_profile, handler_group, invoke_named, invoke_pure,
+    invoke_pure_with_warnings, reset_pure_profile, resolve_id, supported_ids, table_coverage, PureGroup,
     PureInvokeError, PureWarning,
 };

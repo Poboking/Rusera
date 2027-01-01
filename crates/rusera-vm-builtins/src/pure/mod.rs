@@ -194,6 +194,53 @@ pub fn invoke_pure_with_warnings(
     args: &[Option<Value>],
     warnings: &mut dyn FnMut(PureWarning),
 ) -> Result<Value, ErbError> {
+    static PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prof = *PROF_ON.get_or_init(|| std::env::var_os("RUSERA_PURE_PROF").is_some());
+    let t0 = prof.then(std::time::Instant::now);
+    let res = invoke_pure_inner(id, args, warnings);
+    if let Some(t0) = t0 {
+        PURE_PROF.with(|p| {
+            let mut v = p.borrow_mut();
+            if v.is_empty() {
+                v.resize(BUILTINS.len(), (0u64, 0u64));
+            }
+            let i = id.0 as usize;
+            if i < v.len() {
+                v[i].0 += t0.elapsed().as_nanos() as u64;
+                v[i].1 += 1;
+            }
+        });
+    }
+    res
+}
+
+thread_local! {
+    static PURE_PROF: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn dump_pure_profile() -> Vec<(&'static str, u64, u64)> {
+    PURE_PROF.with(|p| {
+        let v = p.borrow();
+        let mut rows: Vec<(&'static str, u64, u64)> = v
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.1 > 0)
+            .map(|(i, &(ns, cnt))| (BUILTINS[i].name, ns, cnt))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows
+    })
+}
+
+pub fn reset_pure_profile() {
+    PURE_PROF.with(|p| p.borrow_mut().clear());
+}
+
+fn invoke_pure_inner(
+    id: BuiltinId,
+    args: &[Option<Value>],
+    warnings: &mut dyn FnMut(PureWarning),
+) -> Result<Value, ErbError> {
     let row = id.row().ok_or_else(|| ErbError::Internal {
         at: "rusera-vm-builtins::invoke_pure",
         detail: format!("bad builtin id {}", id.0),

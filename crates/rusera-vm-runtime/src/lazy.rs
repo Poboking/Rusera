@@ -145,6 +145,8 @@ pub(crate) struct LazyState {
     pub(crate) timing: LazyTimingStats,
     /// 磁盘 erbc 零拷贝段 3 映射池：Some 时 `prog.stmts` 为壳（不含 `stmts`/`strings`）。
     pub(crate) mapped: Option<std::sync::Arc<rusera_vm_ir::MappedStmtPool>>,
+    /// 段 2 表达式节点只读池：Some 时 `prog.exprs.nodes` 为空壳，按根号局部解码。
+    pub(crate) mapped_expr: Option<std::sync::Arc<rusera_vm_ir::MappedExprPool>>,
 }
 
 impl PartialEq for LazyState {
@@ -168,6 +170,7 @@ impl PartialEq for LazyState {
             && self.global_str_base == other.global_str_base
             && self.slots == other.slots
             && self.mapped == other.mapped
+            && self.mapped_expr == other.mapped_expr
             // timing 独立存放且不参与相等：两次独立装载的耗时必然不同，语义状态一致即相等。
             && self.stats.lowered_functions == other.stats.lowered_functions
             && self.stats.failed_functions == other.stats.failed_functions
@@ -189,8 +192,8 @@ pub(crate) struct LazyBoot {
 
 #[derive(Clone, Copy)]
 struct FunctionCodeView<'a> {
-    epool: &'a [ExprNode],
-    sarena: &'a [ExprNode],
+    epool: crate::ExprLookup<'a>,
+    sarena: crate::ExprLookup<'a>,
     sstr: StrLookup<'a>,
     stmts: StmtLookup<'a>,
 }
@@ -240,24 +243,69 @@ impl LazyState {
             );
         }
         let prog = &self.prog;
-        let epool: &[ExprNode] = match prog.exprs.as_ref() {
-            Some(ep_) => ep_.nodes.as_slice(),
-            None => &[],
-        };
         let mapped_ref = self.mapped.as_deref();
-        let (sarena, sstr): (&[ExprNode], StrLookup<'_>) = match prog.stmts.as_ref() {
+        // 仅 mmap 路径需要：按本函数 [ep,end_pc) 的 statement marker 解码本函数语句池窗口；
+        // owned/内存路径直接借用 prog.stmts，零解码零拷贝。
+        let local_stmts = self.decode_local_stmts(ep, end_pc)?;
+        // 极简壳下段 3 节点不常驻：按本函数语句引用的根节点局部解码（子节点递归），
+        // 降级结束后随 local_arena 释放，不再常驻 1.13M 节点（~200 MB）。
+        let local_arena = match mapped_ref {
+            Some(m) => Some(crate::StmtNodeArena::build(m, &local_stmts).map_err(|e| {
+                PrepareError { erbc_pc: ep, what: e }
+            })?),
+            None => None,
+        };
+        // 段 2 表达式节点同样不常驻：仅按本函数指令引用的 `_EVAL_*` 根号局部解码。
+        let local_epool_arena = match self.mapped_expr.as_deref() {
+            Some(me) => {
+                let mut roots: Vec<u32> = Vec::new();
+                if let Some(ep_) = prog.exprs.as_ref() {
+                    for pc in ep..end_pc {
+                        let ins = &prog.code[pc as usize];
+                        let op = ins.op;
+                        let a = ins.a;
+                        if matches!(
+                            op,
+                            crate::ir_op::EVAL_INT
+                                | crate::ir_op::EVAL_STR
+                                | crate::ir_op::EVAL_INT_JZ
+                        ) && a >= 0
+                        {
+                            if let Some(&node) = ep_.roots.get(a as usize) {
+                                roots.push(node);
+                            }
+                        }
+                    }
+                }
+                Some(
+                    crate::StmtNodeArena::build_expr(me, &roots).map_err(|e| PrepareError {
+                        erbc_pc: ep,
+                        what: e,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let epool: crate::ExprLookup<'_> = match &local_epool_arena {
+            Some(a) => crate::ExprLookup::Local(a),
+            None => match prog.exprs.as_ref() {
+                Some(ep_) => crate::ExprLookup::Slice(ep_.nodes.as_slice()),
+                None => crate::ExprLookup::Absent,
+            },
+        };
+        let (sarena, sstr): (crate::ExprLookup<'_>, StrLookup<'_>) = match prog.stmts.as_ref() {
             Some(sp) => (
-                sp.nodes.as_slice(),
+                match &local_arena {
+                    Some(a) => crate::ExprLookup::Local(a),
+                    None => crate::ExprLookup::Slice(sp.nodes.as_slice()),
+                },
                 match mapped_ref {
                     Some(m) => StrLookup::Mapped(m),
                     None => StrLookup::Slice(sp.strings.as_slice()),
                 },
             ),
-            None => (&[], StrLookup::Slice(&[])),
+            None => (crate::ExprLookup::Absent, StrLookup::Slice(&[])),
         };
-        // 仅 mmap 路径需要：按本函数 [ep,end_pc) 的 statement marker 解码本函数语句池窗口；
-        // owned/内存路径直接借用 prog.stmts，零解码零拷贝。
-        let local_stmts = self.decode_local_stmts(ep, end_pc)?;
         let stmts_view = match mapped_ref {
             Some(m) => StmtLookup::Local {
                 sorted: &local_stmts,
@@ -600,6 +648,7 @@ pub(crate) struct LazyBootConfig<'a> {
     /// 生产 seed plan；`None` 时规划器按空 CSV/ERD seed 口径生成。
     pub(crate) global_plan_override: Option<GlobalPlan>,
     pub(crate) mapped: Option<std::sync::Arc<rusera_vm_ir::MappedStmtPool>>,
+    pub(crate) mapped_expr: Option<std::sync::Arc<rusera_vm_ir::MappedExprPool>>,
 }
 
 pub(crate) fn boot_lazy(
@@ -612,6 +661,7 @@ pub(crate) fn boot_lazy(
         meta,
         global_plan_override,
         mapped,
+        mapped_expr,
     } = config;
     // 与 eager 共用唯一规划器：预扫描/区间/layout/private/global plan 只此一份。
     // lazy 按值接管规划结果，随后只做自己的 builder 预热与按函数延迟发射。
@@ -640,7 +690,13 @@ pub(crate) fn boot_lazy(
         sys_names,
         func_by_upper,
         lookup,
-    } = plan_lowering(&prog, meta, global_plan_override, mapped.as_deref())?;
+    } = plan_lowering(
+        &prog,
+        meta,
+        global_plan_override,
+        mapped.as_deref(),
+        mapped_expr.as_deref(),
+    )?;
     let mut builder = ProgramBuilder::new();
     let fn_params = summarize_func_params(
         &prog,
@@ -860,6 +916,7 @@ pub(crate) fn boot_lazy(
         stats: LazyStats::default(),
         timing: LazyTimingStats::default(),
         mapped,
+        mapped_expr,
     };
     Ok(LazyBoot {
         inner,

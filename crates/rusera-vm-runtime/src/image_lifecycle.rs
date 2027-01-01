@@ -106,7 +106,7 @@ impl AdaptedImage {
             .decoded_lazy_shell()
             .map_err(|e| AdapterError::Decode(e.to_string()))?
             .into_owned();
-        Self::assemble_owned_inner(image, prog_owned, global_plan, Some(mapped))
+        Self::assemble_owned_inner(image, prog_owned, global_plan, Some(mapped), None)
     }
 
     /// 调用方已并行完成 `decoded_lazy_shell().into_owned()` 与 `MappedStmtPool` 构建时的装配入口。
@@ -116,7 +116,19 @@ impl AdaptedImage {
         global_plan: GlobalPlan,
         mapped: std::sync::Arc<rusera_vm_ir::MappedStmtPool>,
     ) -> Result<Self, AdapterError> {
-        Self::assemble_owned_inner(image, prog_shell, Some(global_plan), Some(mapped))
+        Self::assemble_owned_inner(image, prog_shell, Some(global_plan), Some(mapped), None)
+    }
+
+    /// 同 [`Self::from_shell_owned`]，同时接管段 2 表达式节点只读池（极简壳路径：
+    /// `prog.exprs.nodes` 为空壳，按 `_EVAL_*` 根号局部解码）。
+    pub fn from_shell_owned_with_expr(
+        image: &ProgramImage,
+        prog_shell: Program<'static>,
+        global_plan: GlobalPlan,
+        mapped: std::sync::Arc<rusera_vm_ir::MappedStmtPool>,
+        mapped_expr: Option<std::sync::Arc<rusera_vm_ir::MappedExprPool>>,
+    ) -> Result<Self, AdapterError> {
+        Self::assemble_owned_inner(image, prog_shell, Some(global_plan), Some(mapped), mapped_expr)
     }
 
     /// W28-L3 r27：调用方已在后台线程完成 `image.decoded().into_owned()`（与
@@ -138,7 +150,7 @@ impl AdaptedImage {
         prog_owned: Program<'static>,
         global_plan: Option<GlobalPlan>,
     ) -> Result<Self, AdapterError> {
-        Self::assemble_owned_inner(image, prog_owned, global_plan, None)
+        Self::assemble_owned_inner(image, prog_owned, global_plan, None, None)
     }
 
     fn assemble_owned_inner(
@@ -146,6 +158,7 @@ impl AdaptedImage {
         mut prog_owned: Program<'static>,
         global_plan: Option<GlobalPlan>,
         mapped: Option<std::sync::Arc<rusera_vm_ir::MappedStmtPool>>,
+        mapped_expr: Option<std::sync::Arc<rusera_vm_ir::MappedExprPool>>,
     ) -> Result<Self, AdapterError> {
         let call_args = image
             .call_args()
@@ -179,6 +192,7 @@ impl AdaptedImage {
             image.block_count().max(1),
             global_plan,
             mapped,
+            mapped_expr,
         )
     }
 
@@ -271,6 +285,7 @@ impl AdaptedImage {
             block_blocks,
             global_plan,
             None,
+            None,
         )
     }
 
@@ -286,6 +301,7 @@ impl AdaptedImage {
         block_blocks: u32,
         global_plan: Option<GlobalPlan>,
         mapped: Option<std::sync::Arc<rusera_vm_ir::MappedStmtPool>>,
+        mapped_expr: Option<std::sync::Arc<rusera_vm_ir::MappedExprPool>>,
     ) -> Result<Self, AdapterError> {
         // entry 元数据在 `boot_lazy` 移动 `prog` 之前取出（仅拷贝标量/名字）。
         let entry_id = prog.entry_function;
@@ -305,6 +321,7 @@ impl AdaptedImage {
                 meta,
                 global_plan_override: global_plan,
                 mapped,
+                mapped_expr,
             },
         )?;
         if entry_id >= boot.inner.function_count() {

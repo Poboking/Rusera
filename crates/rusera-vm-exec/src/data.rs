@@ -317,6 +317,7 @@ mod tests {
             arg_int_base: 0, arg_int_len: 0, arg_str_base: 0, arg_str_len: 0,
             ret_dst: 0, ret_str: false, tail_skip: 0, charged_vars: 0, loop_base: 0,
             ref_base: 0, ref_len: 0, float_base, float_len,
+            const_int_lo: 0, const_int_hi: 0, const_str_lo: 0, const_str_hi: 0,
         }
     }
 

@@ -231,8 +231,8 @@ fn flat_source_payloads_and_nodes_match_decoded_blocks_across_boundaries() {
 }
 
 #[test]
-fn opened_image_survives_truncating_all_three_files() {
-    let (dir, erbc, meta, idx) = copy_fixture("truncate-after-open");
+fn opened_image_views_are_readonly_mmap_backed_and_stable() {
+    let (dir, erbc, meta, idx) = copy_fixture("mmap-after-open");
     let original_erbc = std::fs::read(&erbc).unwrap();
     let original_meta_len = std::fs::metadata(&meta).unwrap().len();
     let original_idx_len = std::fs::metadata(&idx).unwrap().len();
@@ -252,17 +252,20 @@ fn opened_image_survives_truncating_all_three_files() {
     assert_eq!(img.stats().meta_bytes, original_meta_len);
     assert_eq!(img.stats().stmt_idx_bytes, original_idx_len);
 
-    // 模拟外部更新器在映像打开后原地截断血缘文件（含 erbc / meta / sidecar）。
-    for path in [&erbc, &meta, &idx] {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .unwrap_or_else(|e| panic!("truncate {}: {e}", path.display()));
-        f.sync_all().unwrap();
-    }
+    // 生产路径应直接只读 mmap erbc：非空映像首地址页对齐（堆回退只保证 8 字节对齐），
+    // 且段 5 指令视图零拷贝落在原始映射区间内，不再复制整份 428 MB 文件进匿名堆。
+    let raw_ptr = img.raw_bytes().as_ptr() as usize;
+    assert_eq!(raw_ptr % 4096, 0, "program.erbc 应按页对齐的只读 mmap 装载");
+    let code_start = img.code().as_ptr() as usize;
+    let code_end = code_start + img.code().len() * std::mem::size_of::<Inst>();
+    let raw_start = img.raw_bytes().as_ptr() as usize;
+    let raw_end = raw_start + img.raw_bytes().len();
+    assert!(
+        code_start >= raw_start && code_end <= raw_end,
+        "段 5 指令视图应零拷贝借用映射区间"
+    );
 
-    // 已打开映像、共享快照池和所有惰性/解码访问面必须保持原读数，不能崩溃或报映射失败。
+    // 同一映像上的重复访问、共享对象池与重新构建必须稳定且不复制/不漂移。
     assert_eq!(img.raw_bytes(), raw_before.as_slice());
     assert_eq!(img.code(), code_before.as_slice());
     assert_eq!(img.lines(), lines_before.as_slice());
@@ -282,7 +285,11 @@ fn opened_image_survives_truncating_all_three_files() {
     img.build_block(0, &mut block).unwrap();
     assert_eq!(block.count, img.stmt_count());
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(pool);
+    drop(fresh_pool);
+    drop(img);
+    // 关闭映像后释放映射，允许外部更新器整目录替换三件套。
+    assert!(std::fs::remove_dir_all(&dir).is_ok());
 }
 
 #[test]

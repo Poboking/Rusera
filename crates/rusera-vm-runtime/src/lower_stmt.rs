@@ -50,7 +50,7 @@ static NAMED_SYSTEM_DEFS_BY_UPPER: std::sync::LazyLock<
 
 /// 保守判定固定下标表达式是否可能产生副作用。CVARSET 目前不携带固定下标表达式
 /// 给 exec；纯读取可安全丢弃，函数调用/自增减必须显式 Unsupported 而非静默漏执行。
-fn expr_may_have_side_effect(nodes: &[ExprNode], idx: u32, depth: usize) -> bool {
+fn expr_may_have_side_effect(nodes: crate::ExprLookup<'_>, idx: u32, depth: usize) -> bool {
     if depth > 1024 {
         return true;
     }

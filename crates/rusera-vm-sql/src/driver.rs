@@ -613,7 +613,15 @@ impl Driver {
                 // dynamic_gaps 三份产物 sha 逐字节不变）。mmap 只改 I/O 机制，不改 SQL 语义与事务；
                 // SQLite 在平台不支持或映射失败时自动回退普通 read/write，故 best-effort 忽略结果。
                 // 64MiB 是映射上限（实际只映射文件大小，插件库最大约 1.4MB）；:memory: 分支不经此路径。
-                let _ = conn.execute_batch("PRAGMA mmap_size=67108864");
+                // 日志模式同样统一到 WAL + synchronous=NORMAL（与 `connection_open` 既有口径一致）：
+                // delete 日志下每次自动提交事务都要拿独占文件锁并刷 journal，单点查在真实文件系统上
+                // 被放大到 ~190μs；WAL 读事务只碰 shm 索引，实测同机 ~5μs/次（2305 次 437ms→12ms）。
+                // 写根内的库均为本进程单写者（seed 副本落 write_root），WAL 不改变查询/事务语义。
+                // SQL_CONNECT（插件库走此入口）此前绕过 `connection_open` 的 WAL 设置，是开局选择页
+                // 2305 次标量查询耗时 ~250ms 的根因。PRAGMA 失败时保持连接可用（best-effort）。
+                let _ = conn.execute_batch(
+                    "PRAGMA mmap_size=67108864; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL",
+                );
                 Ok(conn)
             }
         }

@@ -459,18 +459,19 @@ fn h_call<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<Actio
 ///
 /// `callee=Some(id)` 时按被调形参表解析 `EXPR_REF_ARG_VALUE`（REF/值按形参类型分派）；
 /// 静态 `CallTypedTry` 在绑定前尚不查形参，传 `None` 保持历史语义。
-pub(crate) fn eval_call_arg_bindings<S: FlatStmtSource>(
+pub(crate) fn eval_call_arg_bindings_into<S: FlatStmtSource>(
     e: &mut KernelExec<S>,
     spec_start: u32,
     spec_len: u16,
     callee: Option<FnId>,
-) -> Result<Vec<crate::call::ArgBinding>, ErbError> {
+    bindings: &mut Vec<crate::call::ArgBinding>,
+) -> Result<(), ErbError> {
     let total = e.image().call_arg_spec_count();
     let end = spec_start.checked_add(spec_len as u32).unwrap_or(u32::MAX);
     if end > total {
         return Err(e.exec_error(ExecErrorKind::InvalidOperand, "call arg spec range out of range"));
     }
-    let mut bindings = Vec::with_capacity(spec_len as usize);
+    bindings.clear();
     for i in 0..spec_len as u32 {
         let spec = e.image().call_arg_spec(spec_start + i);
         if spec.present {
@@ -504,6 +505,17 @@ pub(crate) fn eval_call_arg_bindings<S: FlatStmtSource>(
             bindings.push(crate::call::ArgBinding::Omitted);
         }
     }
+    Ok(())
+}
+
+pub(crate) fn eval_call_arg_bindings<S: FlatStmtSource>(
+    e: &mut KernelExec<S>,
+    spec_start: u32,
+    spec_len: u16,
+    callee: Option<FnId>,
+) -> Result<Vec<crate::call::ArgBinding>, ErbError> {
+    let mut bindings = Vec::with_capacity(spec_len as usize);
+    eval_call_arg_bindings_into(e, spec_start, spec_len, callee, &mut bindings)?;
     Ok(bindings)
 }
 
@@ -521,7 +533,17 @@ fn h_call_typed<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
         } => {
             let tail = dst == TAIL_CALL_DST;
             let dst = if tail { NO_DST } else { dst };
-            let bindings = eval_call_arg_bindings(e, spec_start, spec_len, Some(callee))?;
+            let mut bindings = std::mem::take(&mut e.call_bindings_scratch);
+            if let Err(err) = eval_call_arg_bindings_into(
+                e,
+                spec_start,
+                spec_len,
+                Some(callee),
+                &mut bindings,
+            ) {
+                e.call_bindings_scratch = bindings;
+                return Err(err);
+            }
             Ok(Action::CallTyped {
                 callee,
                 bindings,
@@ -1366,7 +1388,6 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
     if units.is_empty() {
         return Ok(Action::Next);
     }
-    let html = html_text_from_units(units);
 
     if option >= 2 {
         // HTML_PRINTC / HTML_PRINTLC（Kotlin `StatementExecutor.kt:579-610` +
@@ -1407,6 +1428,7 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
             }
             e.emit_units(padded, false)?;
         } else {
+            let html = html_text_from_units(units);
             // C/LC 与普通 HTML_PRINT 共用投影：标签不进正文，按钮/图片登记到宿主。
             // option==2 右对齐先发前导空格，让潜伏的宿主 pending 列号成为按钮列偏移。
             let spaces = ErbStr::from_str(&" ".repeat(pad_len));
@@ -1437,11 +1459,13 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
         // option!=0（Kotlin `printHtml(text, toPrintBuffer=true)`，
         // `LineBufferConsoleSink.kt:2855-2862`）：整段原始 HTML 挂入当前 pending 显示行，不 flush、
         // 不按 `<br>` 切行，与前后 PRINT/PRINTBUTTON 合流；保留 `<div xpos>` 等布局给渲染层。
+        let raw_exec = ErbStr::from_units(units);
         if let Some(host) = e.host_mut() {
+            let html = html_text_from_units(units);
             host.console_mut().begin_html_print();
-            host.console_mut().project_html_line_raw(&html);
+            host.console_mut().project_html_line_raw_owned(html);
         }
-        e.emit_text(ErbStr::from_str(&html), false)?;
+        e.emit_text(raw_exec, false)?;
     } else {
         // option==0（`LineBufferConsoleSink.kt:2863-2887`）：先 flush 尚未闭合的 pending
         // 文本（flushPending(force=false)），再把 HTML 按 `<br>`/裸 LF 切成逐条显示行，
@@ -1461,15 +1485,16 @@ fn h_html_print<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result
                 host.console_mut().begin_html_print();
             }
             for raw in split_html_display_lines(units) {
-                let raw_str = html_text_from_units(&raw);
-                if raw_str.is_empty() {
+                if raw.is_empty() {
                     e.emit_bare_newline()?;
                     continue;
                 }
                 if let Some(host) = e.host_mut() {
-                    host.console_mut().project_html_line_raw(&raw_str);
-                    e.emit_text(ErbStr::from_str(&raw_str), true)?;
+                    let raw_str = html_text_from_units(&raw);
+                    host.console_mut().project_html_line_raw_owned(raw_str);
+                    e.emit_text(ErbStr::from_vec(raw), true)?;
                 } else {
+                    let raw_str = html_text_from_units(&raw);
                     let visible =
                         rusera_vm_host::host_logic::console_text::html_visible_text(&raw_str);
                     if visible.is_empty() {

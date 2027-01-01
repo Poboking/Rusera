@@ -93,7 +93,7 @@ impl FuncMeta {
 /// 映像常驻统计（给 `KernelStats` 填字段）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ProgramStats {
-    /// 兼容旧字段名：当前值是常驻私有 `program.erbc` 快照字节数（不再 mmap）。
+    /// 兼容旧字段名：当前值是 `program.erbc` 只读 mmap（或回退堆快照）的字节数。
     pub mapped_program_bytes: u64,
     pub program_strings_bytes: u64,
     pub program_strings_count: u32,
@@ -114,7 +114,7 @@ pub struct StmtSummary {
     pub code: u32,
 }
 
-/// 段 5 指令流视图：从对齐私有快照零拷贝借用，或非小端/未对齐时退回 owned 副本。
+/// 段 5 指令流视图：从只读映射/对齐快照零拷贝借用，或非小端/未对齐时退回 owned 副本。
 enum CodeView {
     /// (段起点字节偏移, 指令条数)：字节在 `ProgramImage::raw` 的私有快照里。
     Borrowed { off: usize, len: usize },
@@ -276,8 +276,8 @@ impl OpenDiagnostics {
 
 /// 只读程序映像。
 pub struct ProgramImage {
-    /// `program.erbc` 打开时一次读入的对齐私有不可变快照。与 `MappedStmtPool` 共享同一份
-    /// `Arc<AlignedBytes>`，两者只读借出，不复制整份文件，也不受外部文件截断影响。
+    /// `program.erbc` 打开时的只读 mmap 视图（mmap 不可用时退回对齐堆快照）。与 `MappedStmtPool` 共享同一份
+    /// `Arc<AlignedBytes>`，两者只读借出，不复制整份文件；映射期间文件必须保持不变。
     pub(crate) raw: Arc<AlignedBytes>,
     header: ContainerHeader,
     strings: ProgramStrings,
@@ -292,7 +292,7 @@ pub struct ProgramImage {
     func_index_upper: Vec<(String, u32)>,
     entry_function: u32,
     global_slots: u32,
-    /// 段 5 指令流：私有快照按 u64 对齐，常年走安全 Pod 零拷贝借用；仅在非小端/未对齐
+    /// 段 5 指令流：映射/快照满足 `Inst` 对齐，常年走安全 Pod 零拷贝借用；仅在非小端/未对齐
     /// 的理论分支退回 owned `Vec<Inst>`。
     code: CodeView,
     lines: Vec<i32>,
@@ -832,6 +832,18 @@ impl ProgramImage {
             ..self.stmt_section_off + base + end])
     }
 
+    /// 构建段 2 表达式节点只读视图（按根惰性解码，不常驻全量节点）。
+    pub fn mapped_expr_pool(&self) -> Result<crate::MappedExprPool, LoadError> {
+        if !self.header.is_present(container::SECTION_EXPRESSIONS) {
+            return Ok(crate::MappedExprPool::empty(self.raw.clone()));
+        }
+        let (from, to) = self
+            .header
+            .section_range(container::SECTION_EXPRESSIONS, self.raw.len())
+            .map_err(|e| LoadError::Format(container::message_of(&e)))?;
+        crate::MappedExprPool::from_section(self.raw.clone(), from, to)
+    }
+
     /// 构建段 3 零拷贝语句视图池（只读私有快照的记录/串表 + 紧凑 u32 偏移表）。
     pub fn mapped_stmt_pool(&self) -> Result<crate::MappedStmtPool, LoadError> {
         crate::MappedStmtPool::from_program_image(self)
@@ -841,6 +853,13 @@ impl ProgramImage {
     /// 不常驻 `stmts` 记录与局部串表 `strings`（由 `mapped_stmt_pool()` 按需供给）。
     pub fn decoded_lazy_shell(&self) -> Result<crate::program::Program<'_>, LoadError> {
         crate::program::decode_lazy_shell_shared(&self.raw, Some(&self.stmt_idx))
+            .map_err(LoadError::Format)
+    }
+
+    /// 同 [`Self::decoded_lazy_shell`]，但段 3 语句节点区也不物化（节点由
+    /// `mapped_stmt_pool()` 按函数/按需解码，`Program.stmts.nodes` 为空壳）。
+    pub fn decoded_lazy_shell_compact(&self) -> Result<crate::program::Program<'_>, LoadError> {
+        crate::program::decode_lazy_shell_compact_shared(&self.raw, Some(&self.stmt_idx))
             .map_err(LoadError::Format)
     }
 

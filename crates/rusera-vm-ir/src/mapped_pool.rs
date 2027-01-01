@@ -30,12 +30,23 @@ pub struct MappedStmtPool {
     str_data_off: usize,
     /// `string_count + 1` 项局部串偏移（相对串数据区起点；末项 = `data_len`）。
     str_offsets: Box<[u32]>,
+    /// 段 3 节点区起点（绝对 raw 偏移）。
+    node_abs_off: usize,
+    node_count: u32,
+    /// `node_count + 1` 项节点偏移（相对节点区起点；末项 = 节点区字节长）。
+    node_offsets: Box<[u32]>,
+    scan_max_local: u32,
+    scan_any_local: bool,
+    scan_max_result: u32,
+    scan_max_count: u32,
+    scan_any_count: bool,
 }
 
 impl fmt::Debug for MappedStmtPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MappedStmtPool")
             .field("stmt_count", &self.stmt_count)
+            .field("node_count", &self.node_count)
             .field("string_count", &self.str_offsets.len().saturating_sub(1))
             .field("rec_len", &self.rec_len)
             .finish()
@@ -48,6 +59,13 @@ impl PartialEq for MappedStmtPool {
             && self.rec_len == other.rec_len
             && self.str_offsets == other.str_offsets
             && self.rec_offsets == other.rec_offsets
+            && self.node_offsets == other.node_offsets
+            && self.node_abs_off == other.node_abs_off
+            && self.scan_max_local == other.scan_max_local
+            && self.scan_any_local == other.scan_any_local
+            && self.scan_max_result == other.scan_max_result
+            && self.scan_max_count == other.scan_max_count
+            && self.scan_any_count == other.scan_any_count
             && self.str_data_off == other.str_data_off
             && self.rec_abs_off == other.rec_abs_off
             && self.bytes[self.rec_abs_off..self.rec_abs_off + self.rec_len]
@@ -74,6 +92,14 @@ impl MappedStmtPool {
                 rec_offsets: vec![0].into_boxed_slice(),
                 str_data_off: 0,
                 str_offsets: vec![0].into_boxed_slice(),
+                node_abs_off: 0,
+                node_count: 0,
+                node_offsets: vec![0].into_boxed_slice(),
+                scan_max_local: 0,
+                scan_any_local: false,
+                scan_max_result: 0,
+                scan_max_count: 0,
+                scan_any_count: false,
             });
         }
         let raw = &img.raw;
@@ -166,6 +192,19 @@ impl MappedStmtPool {
                 img.stmt_count
             )));
         }
+        // 段 3 节点区：一次线性校验并生成紧凑节点偏移表 + 预扫描指标；不常驻 ExprNode。
+        let records_off = img.stmt_records_off;
+        let section_end = sec_off
+            .checked_add(records_off)
+            .ok_or_else(|| LoadError::Format("段 3 记录区起点溢出".to_string()))?;
+        if records_off < str_data_end.saturating_sub(sec_off) || section_end > raw.len() {
+            return Err(LoadError::Format("段 3 节点区范围越过只读快照".to_string()));
+        }
+        let table = program::build_stmt_node_table(&raw[sec_off..section_end])
+            .map_err(LoadError::Format)?;
+        let node_abs_off = sec_off + table.node_off_in_section;
+        let node_count = table.node_offsets.len().saturating_sub(1) as u32;
+
         let rec_len = img.stmt_records_len;
         let mut rec_offsets = Vec::with_capacity(idx_offsets.len() + 1);
         rec_offsets.extend_from_slice(idx_offsets);
@@ -179,6 +218,14 @@ impl MappedStmtPool {
             rec_offsets: rec_offsets.into_boxed_slice(),
             str_data_off,
             str_offsets: str_offsets.into_boxed_slice(),
+            node_abs_off,
+            node_count,
+            node_offsets: table.node_offsets.into_boxed_slice(),
+            scan_max_local: table.scan_max_local,
+            scan_any_local: table.scan_any_local,
+            scan_max_result: table.scan_max_result,
+            scan_max_count: table.scan_max_count,
+            scan_any_count: table.scan_any_count,
         })
     }
 
@@ -194,7 +241,41 @@ impl MappedStmtPool {
 
     /// 只读驻留诊断：本表自有的堆字节（不含与 `ProgramImage` 共享的快照字节）。
     pub fn owned_heap_bytes(&self) -> usize {
-        self.rec_offsets.len() * 4 + self.str_offsets.len() * 4
+        self.rec_offsets.len() * 4 + self.str_offsets.len() * 4 + self.node_offsets.len() * 4
+    }
+    #[inline]
+    pub fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    /// 段 3 全节点 `LOCAL/LOCALS/RESULT/COUNT` 预扫描指标：
+    /// `(max_local, any_local, max_result, max_count, any_count)`。
+    #[inline]
+    pub fn stmt_scan_metrics(&self) -> (u32, bool, u32, u32, bool) {
+        (
+            self.scan_max_local,
+            self.scan_any_local,
+            self.scan_max_result,
+            self.scan_max_count,
+            self.scan_any_count,
+        )
+    }
+
+    /// 按段 3 节点下标从只读快照按需解一条 `ExprNode`（不常驻全局节点数组）。
+    pub fn decode_node(&self, idx: u32) -> Result<crate::program::ExprNode, String> {
+        if idx >= self.node_count {
+            return Err(format!("段 3 表达式节点 {idx} 越界（共 {} 个）", self.node_count));
+        }
+        let a = self.node_offsets[idx as usize] as usize;
+        let b = self.node_offsets[idx as usize + 1] as usize;
+        if a > b {
+            return Err(format!("段 3 表达式节点 {idx} 偏移非法"));
+        }
+        let slice = &self.bytes[self.node_abs_off + a..self.node_abs_off + b];
+        program::decode_expr_node_slice(slice, self.string_count(), |i| {
+            self.get_str(i).map(str::to_string)
+        })
+        .map_err(|e| format!("段 3 表达式节点 {idx}：{e}"))
     }
 
     #[inline]
@@ -241,5 +322,211 @@ impl MappedStmtPool {
             }
         }
         Ok(s)
+    }
+}
+
+/// 段 2 表达式节点只读视图：按根表根号惰性解码节点，不常驻 1.09M `ExprNode`（~175 MB）。
+pub struct MappedExprPool {
+    bytes: Arc<AlignedBytes>,
+    node_abs_off: usize,
+    node_count: u32,
+    node_offsets: Box<[u32]>,
+    strings_len: usize,
+    str_data_abs_off: usize,
+    str_offsets: Box<[u32]>,
+    scan_max_local: u32,
+    scan_any_local: bool,
+    scan_max_result: u32,
+    scan_max_count: u32,
+    scan_any_count: bool,
+}
+
+impl fmt::Debug for MappedExprPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappedExprPool")
+            .field("node_count", &self.node_count)
+            .finish()
+    }
+}
+
+impl PartialEq for MappedExprPool {
+    fn eq(&self, other: &Self) -> bool {
+        self.node_count == other.node_count
+            && self.node_abs_off == other.node_abs_off
+            && self.node_offsets == other.node_offsets
+            && self.str_offsets == other.str_offsets
+            && self.str_data_abs_off == other.str_data_abs_off
+            && self.scan_max_local == other.scan_max_local
+            && self.scan_any_local == other.scan_any_local
+            && self.scan_max_result == other.scan_max_result
+            && self.scan_max_count == other.scan_max_count
+            && self.scan_any_count == other.scan_any_count
+            && self.node_bytes() == other.node_bytes()
+    }
+}
+
+impl Eq for MappedExprPool {}
+
+impl MappedExprPool {
+    pub(crate) fn empty(bytes: Arc<AlignedBytes>) -> Self {
+        Self {
+            bytes,
+            node_abs_off: 0,
+            node_count: 0,
+            node_offsets: vec![0].into_boxed_slice(),
+            strings_len: 0,
+            str_data_abs_off: 0,
+            str_offsets: vec![0].into_boxed_slice(),
+            scan_max_local: 0,
+            scan_any_local: false,
+            scan_max_result: 0,
+            scan_max_count: 0,
+            scan_any_count: false,
+        }
+    }
+
+    pub(crate) fn from_section(
+        bytes: Arc<AlignedBytes>,
+        sec_off: usize,
+        sec_end: usize,
+    ) -> Result<Self, LoadError> {
+        if sec_off > sec_end || sec_end > bytes.len() {
+            return Err(LoadError::Format("段 2 表达式区范围越过只读快照".to_string()));
+        }
+        let section = &bytes[sec_off..sec_end];
+        if section.len() < 16 {
+            return Err(LoadError::Format("段 2 表达式段头部不足 16 字节".to_string()));
+        }
+        let rd = |off: usize| -> u32 {
+            u32::from_le_bytes([
+                section[off],
+                section[off + 1],
+                section[off + 2],
+                section[off + 3],
+            ])
+        };
+        let str_count = rd(8) as usize;
+        let data_len = rd(12) as usize;
+        let offsets_start = 16usize;
+        let offsets_bytes = str_count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| LoadError::Format("段 2 串偏移表长度溢出".to_string()))?;
+        let str_data_rel = offsets_start
+            .checked_add(offsets_bytes)
+            .ok_or_else(|| LoadError::Format("段 2 串数据区偏移溢出".to_string()))?;
+        let str_data_end_rel = str_data_rel
+            .checked_add(data_len)
+            .ok_or_else(|| LoadError::Format("段 2 串数据区长度溢出".to_string()))?;
+        if str_data_end_rel > section.len() {
+            return Err(LoadError::Format("段 2 局部串数据区越过段尾".to_string()));
+        }
+        let mut str_offsets = Vec::with_capacity(str_count + 1);
+        let mut prev = 0u32;
+        for i in 0..=str_count {
+            let o = rd(offsets_start + i * 4);
+            if (i > 0 && o < prev)
+                || (o as usize) > data_len
+                || (i == str_count && o as usize != data_len)
+            {
+                return Err(LoadError::Format(format!(
+                    "段 2 局部串偏移第 {i} 项 {o} 越界/非单调"
+                )));
+            }
+            prev = o;
+            str_offsets.push(o);
+        }
+        let table = program::build_expr_node_table(section).map_err(LoadError::Format)?;
+        let node_count = table.node_offsets.len().saturating_sub(1) as u32;
+        // 校验根表所有根节点下标 < node_count（与 ExprPool::validate 同判据）。
+        if section.len() >= 4 {
+            let root_count = u32::from_le_bytes([
+                section[4],
+                section[5],
+                section[6],
+                section[7],
+            ]) as usize;
+            let roots_start = section.len().saturating_sub(root_count.saturating_mul(4));
+            for i in 0..root_count {
+                let off = roots_start + i * 4;
+                let r = u32::from_le_bytes([
+                    section[off],
+                    section[off + 1],
+                    section[off + 2],
+                    section[off + 3],
+                ]);
+                if r >= node_count {
+                    return Err(LoadError::Format(format!(
+                        "段 2 表达式根 {i} 的节点下标 {r} 越界（共 {node_count} 个节点）"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            node_abs_off: sec_off + table.node_off_in_section,
+            node_count,
+            node_offsets: table.node_offsets.into_boxed_slice(),
+            strings_len: str_count,
+            str_data_abs_off: sec_off + str_data_rel,
+            str_offsets: str_offsets.into_boxed_slice(),
+            scan_max_local: table.scan_max_local,
+            scan_any_local: table.scan_any_local,
+            scan_max_result: table.scan_max_result,
+            scan_max_count: table.scan_max_count,
+            scan_any_count: table.scan_any_count,
+            bytes,
+        })
+    }
+
+    fn node_bytes(&self) -> &[u8] {
+        let len = self.node_offsets.last().copied().unwrap_or(0) as usize;
+        let start = self.node_abs_off;
+        let end = start.saturating_add(len).min(self.bytes.len());
+        if start <= end {
+            &self.bytes[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    pub fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    #[inline]
+    pub fn owned_heap_bytes(&self) -> usize {
+        self.node_offsets.len() * 4 + self.str_offsets.len() * 4
+    }
+
+    #[inline]
+    pub fn expr_scan_metrics(&self) -> (u32, bool, u32, u32, bool) {
+        (
+            self.scan_max_local,
+            self.scan_any_local,
+            self.scan_max_result,
+            self.scan_max_count,
+            self.scan_any_count,
+        )
+    }
+
+    pub fn decode_node(&self, idx: u32) -> Result<crate::program::ExprNode, String> {
+        if idx >= self.node_count {
+            return Err(format!("段 2 表达式节点 {idx} 越界（共 {} 个）", self.node_count));
+        }
+        let a = self.node_offsets[idx as usize] as usize;
+        let b = self.node_offsets[idx as usize + 1] as usize;
+        if a > b {
+            return Err(format!("段 2 表达式节点 {idx} 偏移非法"));
+        }
+        let slice = &self.bytes[self.node_abs_off + a..self.node_abs_off + b];
+        program::decode_expr_node_slice(slice, self.strings_len, |i| {
+            let sa = *self.str_offsets.get(i)? as usize;
+            let sb = *self.str_offsets.get(i + 1)? as usize;
+            std::str::from_utf8(&self.bytes[self.str_data_abs_off + sa..self.str_data_abs_off + sb])
+                .ok()
+                .map(str::to_string)
+        })
+        .map_err(|e| format!("段 2 表达式节点 {idx}：{e}"))
     }
 }

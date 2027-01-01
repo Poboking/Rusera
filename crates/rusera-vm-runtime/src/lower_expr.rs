@@ -262,10 +262,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
     /// - 私有/全局数组：`dims.last() - 最后一维坐标`（未写下标按 0，非字面量保守取 1）；
     /// - 系统变量：`u32::MAX`（store 侧 `check_element` 逐项验界）。
     pub(super) fn array_room(&self, arena: Arena, node: u32, pc: u32) -> u32 {
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(ExprNode::VarRef {
             name,
             sub_key,
@@ -355,10 +352,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
         node: u32,
         pc: u32,
     ) -> Result<VarRef, AdapterError> {
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(ExprNode::VarRef {
             name,
             sub_key,
@@ -375,7 +369,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
             );
         }
         let flat_index = |dims: &[u32]| -> Result<u32, AdapterError> {
-            match static_flat_index(nodes, indices, dims) {
+            match static_flat_index(&nodes, indices, dims) {
                 Ok(i) => Ok(i),
                 Err(IndexError::Unsupported(m)) => Err(AdapterError::Unsupported { pc, what: m }),
                 Err(IndexError::Invalid(m)) => Err(AdapterError::Invalid { pc, what: m }),
@@ -749,10 +743,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
         end: u32,
         pc: u32,
     ) -> Result<PendingStmt, AdapterError> {
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(ExprNode::VarRef {
             name,
             sub_key,
@@ -984,10 +975,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                 format!("expression slot-kind nesting exceeds 256 levels at node {node}"),
             );
         }
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(n) = nodes.get(node as usize) else {
             return invalid(
                 pc,
@@ -1058,10 +1046,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
         node: u32,
         pc: u32,
     ) -> Result<ExprIdx, AdapterError> {
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(n) = nodes.get(node as usize) else {
             return invalid(
                 pc,
@@ -1349,10 +1334,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
         if node == program::NONE_REF {
             return Ok(self.emit.b.str_const(""));
         }
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(n) = nodes.get(node as usize) else {
             return invalid(
                 pc,
@@ -1414,10 +1396,7 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
         node: u32,
         pc: u32,
     ) -> Result<LoweredStmtForm, AdapterError> {
-        let nodes: &'a [ExprNode] = match arena {
-            Arena::Expr => self.code.epool,
-            Arena::Stmt => self.code.sarena,
-        };
+        let nodes = self.code.expr_nodes(arena);
         let Some(ExprNode::FormString { parts, .. }) = nodes.get(node as usize) else {
             return unsupported(
                 pc,

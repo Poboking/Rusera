@@ -61,7 +61,7 @@ pub use builder::BlockBuilder;
 pub use boot_failure::{BootFailure, BootFailureKind, HEAP_SHORTAGE_TEXT};
 pub use compile_error::CompileError;
 pub use error::{LoadError, Lookup};
-pub use mapped_pool::MappedStmtPool;
+pub use mapped_pool::{MappedExprPool, MappedStmtPool};
 pub use flat_pool_budget::FlatPoolBudget;
 pub use image::{
     FuncId, FuncMeta, LoadOptions, ProgramImage, ProgramStats, StmtSummary, BLOCK_STMTS,

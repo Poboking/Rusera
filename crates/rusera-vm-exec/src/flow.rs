@@ -230,13 +230,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 chunk.kind,
                 button_int.is_some() || !button_str.is_empty(),
             );
-            host.console_mut().console_emit_chunk(
+            host.console_mut().console_emit_chunk_erb(
                 port_kind,
-                &chunk.text.to_string(),
+                &chunk.text,
                 chunk.fore.map(|(r, g, b)| [r, g, b]),
                 chunk.back.map(|(r, g, b)| [r, g, b]),
                 chunk.font_style,
-                &chunk.font_face.to_string(),
+                &chunk.font_face,
                 button_int,
                 button_str,
             );

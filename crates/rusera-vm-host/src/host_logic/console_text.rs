@@ -115,12 +115,58 @@ fn units_to_string(units: Vec<u16>) -> String {
 
 /// `htmlVisibleText`：剥标签 + 实体还原（委托 `rusera-vm-fn::html_entities::html_to_plain_text_lenient`）。
 pub fn html_visible_text(html: &str) -> String {
+    if !html.as_bytes().contains(&b'<') && !html.as_bytes().contains(&b'&') {
+        return html.to_string();
+    }
     units_to_string(html_to_plain_text_lenient(&string_to_units(html)))
 }
 
+/// UTF-8 直扫版 `<[^<]*>` 贪心剥标签（与 `rusera_vm_fn::html_entities::strip_html_tags`
+/// 的 UTF-16 核心逐字节等价：`<`/`>` 为 ASCII 单字节，UTF-8 多字节续字节不会与之混淆）。
+fn strip_tags_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if !bytes.contains(&b'<') {
+        return raw.to_string();
+    }
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' {
+            let mut k = i + 1;
+            while k < len && bytes[k] != b'<' {
+                k += 1;
+            }
+            if let Some(rel) = bytes[i + 1..k].iter().rposition(|&b| b == b'>') {
+                i = i + 1 + rel + 1;
+                continue;
+            }
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && bytes[i] != b'<' {
+            i += 1;
+        }
+        out.push_str(&raw[start..i]);
+    }
+    out
+}
+
 /// 显示路径的可见文本：先剥注释，再走同一 units 剥标签/还原核心。
+/// 热路径（逐格地图行只含 `<font>` 标签、无实体/注释）直接 UTF-8 单趟剥标签，避免
+/// UTF-8→UTF-16→UTF-8 双转换；含 `&` 实体时仍走权威 units 核心保持逐字符同口径。
 pub fn html_display_text(html: &str) -> String {
-    html_visible_text(&strip_comments(html))
+    let has_comment = find_ci(html, "<!--", 0).is_some();
+    if !has_comment {
+        if !html.as_bytes().contains(&b'&') {
+            return strip_tags_str(html);
+        }
+        return html_visible_text(html);
+    }
+    let stripped = strip_comments(html);
+    html_visible_text(&stripped)
 }
 
 /// 按钮正文标签删除后折叠空白（extractHtmlOptions label 口径）。
@@ -430,6 +476,14 @@ pub fn extract_html_options(
     next_group: &mut i32,
 ) -> Vec<HtmlOption> {
     if html.is_empty() {
+        return Vec::new();
+    }
+    // 热路径（逐格地图行）：无按钮/clearbutton 时无需剥注释整份拷贝；若当前仍在
+    // clearbutton 区间内则必须继续扫描闭合标签以维护跨行状态，故仅该情况放行。
+    if !clear.inside
+        && find_ci(html, "<button", 0).is_none()
+        && find_ci(html, "<clearbutton", 0).is_none()
+    {
         return Vec::new();
     }
     let src = strip_comments(html);

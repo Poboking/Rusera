@@ -3358,12 +3358,13 @@ fn shared_planner_eager_and_lazy_requests_yield_identical_layout_snapshot() {
     // 私有/全局 plan、维度/初值投影和名字索引。两路现在只可在 seed 传递方式上不同。
     let prog = reset_layout_program();
     let meta = reset_layout_meta();
-    let eager_request = plan_lowering(&prog, Some(&meta), None, None).unwrap();
+    let eager_request = plan_lowering(&prog, Some(&meta), None, None, None).unwrap();
     // 生产 lazy 走显式 seed；其值必须与 eager 侧空 seed 现场规划完全一致。
     let lazy_request = plan_lowering(
         &prog,
         Some(&meta),
         Some(eager_request.global_plan.clone()),
+        None,
         None,
     )
     .unwrap();

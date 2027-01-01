@@ -25,8 +25,8 @@ use crate::console_retention::{
 use crate::dispatch::DispatchTable;
 use crate::error::CallError;
 use crate::source::{
-    ExprIdx, FlatImage, FlatStmtSource, FnId, FormIdx, ParamTarget, StmtIdx, VarRef, NO_DST,
-    OP_COUNT, OP_GAP,
+    ExprIdx, FlatImage, FlatStmtSource, FnId, FormIdx, ParamTarget, Site, StmtIdx, VarRef, NO_DST,
+    OP_ASSIGN, OP_COUNT, OP_GAP, OP_JUMP, OP_JUMP_IF_FALSE, OP_NOP,
 };
 use crate::wait::{truncate_utf16, WaitSpec};
 
@@ -314,6 +314,11 @@ pub(crate) struct Frame {
     /// RETURN 时截断回 `float_base`（与 int/str 帧桶同口径）。
     pub float_base: u32,
     pub float_len: u32,
+    /// 私有 CONST 局部槽位图（0..128 槽；更高槽回落 image 表线性扫描）。
+    pub const_int_lo: u64,
+    pub const_int_hi: u64,
+    pub const_str_lo: u64,
+    pub const_str_hi: u64,
 }
 
 /// W9-REF：REF 形参别名的目标存储（绝对槽位，不随帧相对下标解释）。
@@ -405,8 +410,29 @@ pub struct OomReport {
     pub limit: u64,
 }
 
+pub struct ProfileData {
+    pub op_ns: Vec<u64>,
+    pub op_cnt: Vec<u64>,
+    pub fn_ns: Vec<u64>,
+    pub fn_cnt: Vec<u64>,
+}
+
+impl ProfileData {
+    pub fn total_ns(&self) -> u64 {
+        self.op_ns.iter().sum()
+    }
+    pub fn total_cnt(&self) -> u64 {
+        self.op_cnt.iter().sum()
+    }
+}
+
 /// 单线程内核执行器（默认镜像类型 `FlatImage`；可泛型为其他 `FlatStmtSource`）。
 pub struct KernelExec<S: FlatStmtSource = FlatImage> {
+    /// 诊断采样（默认 None；仅 host 探针开启，逐语句计时会显著放慢执行）。
+    profile: Option<ProfileData>,
+    /// 函数调用点解析缓存（按 call_idx 稠密表；0=未解析，高位置位=纯内建 id，
+    /// 其余=用户函数 id+1，`u32::MAX`=走慢路（宿主内建/特殊 HTML/未知名））。
+    pub(crate) call_res_cache: Vec<u32>,
     image: S,
     cfg: ExecConfig,
     table: DispatchTable<S>,
@@ -439,7 +465,6 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     pub(crate) poison_class: u8,
     pub(crate) oom: Option<OomReport>,
     pub(crate) counters: Counters,
-    pub(crate) strings_charged: u64,
     pub(crate) loops: Vec<LoopState>,
     pub(crate) repeat_count: i64,
     pub(crate) awaiting: Option<Awaiting>,
@@ -545,7 +570,117 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     /// SAVEGLOBAL 钩子失败时的宿主诊断详情（C# 只抛固定 Lang 文案，本字段不改变
     /// 错误消息，仅避免钩子返回的 detail 永久丢失）。
     pub(crate) global_save_error_detail: Option<String>,
+    /// 字符串字面量（EXPR_STR）的 ErbStr 缓存：按 string id 索引，首次求值构造一次，
+    /// 之后只做 Rc 句柄克隆（预算预检仍逐次执行，不改变 OOM 语义）。
+    pub(crate) str_lit_cache: Vec<Option<ErbStr>>,
+    /// 系统变量引用记录（call_expr 记录号）→ 名字解析结果缓存：0 = 未解析，
+    /// `id + 1` = 实存 def id（高位 0），`SYS_PSEUDO_TAG | idx` = 伪变量表下标。
+    /// call_expr 记录在 image 生命周期内不可变，缓存跨语句/跨回合永久有效。
+    pub(crate) sys_rec_cache: Vec<u32>,
+    /// 调用热路径 scratch：形参表/缺省表/绑定预计算结果/实参绑定 Vec 跨调用复用容量，
+    /// 避免每 CALL 一次分配多个 Vec（调用返回/换帧完成后即归还）。
+    pub(crate) call_params_scratch: Vec<crate::source::ParamSlot>,
+    pub(crate) call_defaults_scratch: Vec<Option<crate::source::ParamDefault>>,
+    pub(crate) call_prepared_scratch: Vec<crate::call::BoundParam>,
+    pub(crate) call_bindings_scratch: Vec<crate::call::ArgBinding>,
+    /// 镜像全局元数据缓存（image 装载后不变）：RESULT/COUNT 保留槽边界与全局 CONST 区间。
+    pub(crate) getvar_result_slots_cache: u32,
+    pub(crate) getvar_count_base_cache: u32,
+    pub(crate) getvar_count_slots_cache: u32,
+    pub(crate) global_const_int_ranges: Vec<(u32, u32)>,
+    pub(crate) global_const_str_ranges: Vec<(u32, u32)>,
 }
+
+/// 解释循环内联热派发：命中 4 个最高频 op 时就地完成，返回 `Ok(true)` 表示已处理并提交 pc；
+/// `Ok(false)` 交给通用 `dispatch_step`（保证 CALL/RETURN/HTML/异常面完全一致）。
+macro_rules! hot_step {
+    ($exec:ident, $pc:expr) => {{
+        let pc = $pc;
+        (|| -> Result<bool, ErbError> {
+        let op = $exec.image.op(pc);
+        match op {
+            OP_ASSIGN => match $exec.image.site(pc) {
+                Site::Assign { dst, expr } => {
+                    $exec.assign(dst, expr)?;
+                    if let Some(f) = $exec.frames.last_mut() {
+                        f.pc = pc + 1;
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            OP_JUMP => match $exec.image.site(pc) {
+                Site::Jump { target } => {
+                    if target >= $exec.image().stmt_count() {
+                        Err($exec.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "jump target out of range",
+                        ))
+                    } else {
+                        if let Some(f) = $exec.frames.last_mut() {
+                            f.pc = target;
+                        }
+                        Ok(true)
+                    }
+                }
+                _ => Ok(false),
+            },
+            OP_JUMP_IF_FALSE => match $exec.image.site(pc) {
+                Site::JumpIfFalse { expr, target } => {
+                    if $exec.eval_bool(expr)? {
+                        if let Some(f) = $exec.frames.last_mut() {
+                            f.pc = pc + 1;
+                        }
+                    } else {
+                        if target >= $exec.image().stmt_count() {
+                            return Err($exec.exec_error(
+                                ExecErrorKind::InvalidOperand,
+                                "jump target out of range",
+                            ));
+                        }
+                        if let Some(f) = $exec.frames.last_mut() {
+                            f.pc = target;
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            OP_NOP => {
+                if let Some(f) = $exec.frames.last_mut() {
+                    f.pc = pc + 1;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+        })()
+    }};
+}
+
+impl<S: FlatStmtSource> KernelExec<S> {
+    #[inline]
+    pub(crate) fn max_expr_depth(&self) -> u32 {
+        self.cfg.max_expr_depth
+    }
+
+    #[inline]
+    pub(crate) fn is_global_const_slot(&self, slot: u32, is_str: bool) -> bool {
+        let ranges = if is_str {
+            &self.global_const_str_ranges
+        } else {
+            &self.global_const_int_ranges
+        };
+        if ranges.is_empty() {
+            return false;
+        }
+        let idx = ranges.partition_point(|&(b, _)| b <= slot);
+        idx > 0 && slot < ranges[idx - 1].1
+    }
+}
+
+/// `sys_rec_cache` 中伪变量项的标记位；低 31 位为伪变量表下标。
+pub(crate) const SYS_PSEUDO_TAG: u32 = 0x8000_0000;
 
 /// `dispatch_step` 的统一结果：Next/Jump/Call/CallTyped 与 OP_GAP 跳过已在派发层提交，
 /// 只剩两个解释循环各自处理的边界动作。
@@ -567,6 +702,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let global_str_init: Vec<(u32, String)> = image.global_str_init().to_vec();
         let global_real_init: Vec<(u32, f64)> = image.global_real_init().to_vec();
         let fcount = image.function_count() as usize;
+        let str_count = image.string_count() as usize;
+        let call_expr_count = image.call_expr_count() as usize;
         let mut local_int_init: Vec<Vec<(u32, i64)>> = vec![Vec::new(); fcount];
         for &(fn_id, slot, v) in image.func_local_int_init() {
             if let Some(list) = local_int_init.get_mut(fn_id as usize) {
@@ -579,8 +716,43 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 list.push((slot, ErbStr::from_units(image.string(sid))));
             }
         }
+        let getvar_result_slots_cache = image.getvar_result_slots();
+        let getvar_count_base_cache = image.getvar_count_base();
+        let getvar_count_slots_cache = image.getvar_count_slots();
+        let mut global_const_int_ranges = Vec::new();
+        let mut global_const_str_ranges = Vec::new();
+        for &(b, len, is_str) in image.global_const_ranges() {
+            if len == 0 {
+                continue;
+            }
+            let e = b.saturating_add(len);
+            if is_str {
+                global_const_str_ranges.push((b, e));
+            } else {
+                global_const_int_ranges.push((b, e));
+            }
+        }
+        // 区间按基址排序合并，后续 `is_global_const_slot` 可 O(log n) 二分判定。
+        for ranges in [&mut global_const_int_ranges, &mut global_const_str_ranges] {
+            ranges.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+            for (b, e) in ranges.iter().copied() {
+                if let Some(last) = merged.last_mut() {
+                    if b <= last.1 {
+                        if e > last.1 {
+                            last.1 = e;
+                        }
+                        continue;
+                    }
+                }
+                merged.push((b, e));
+            }
+            *ranges = merged;
+        }
         let table = DispatchTable::new();
         let mut exec = KernelExec {
+            profile: None,
+            call_res_cache: Vec::new(),
             image,
             cfg,
             table,
@@ -607,7 +779,6 @@ impl<S: FlatStmtSource> KernelExec<S> {
             poison_class: 0,
             oom: None,
             counters: Counters::default(),
-            strings_charged: 0,
             loops: Vec::new(),
             repeat_count: 0,
             awaiting: None,
@@ -653,6 +824,17 @@ impl<S: FlatStmtSource> KernelExec<S> {
             chara_template_no_port: 0,
             chara_template_missing_defs: 0,
             global_save_error_detail: None,
+            str_lit_cache: vec![None; str_count],
+            sys_rec_cache: vec![0; call_expr_count],
+            call_params_scratch: Vec::new(),
+            call_defaults_scratch: Vec::new(),
+            call_prepared_scratch: Vec::new(),
+            call_bindings_scratch: Vec::new(),
+            getvar_result_slots_cache,
+            getvar_count_base_cache,
+            getvar_count_slots_cache,
+            global_const_int_ranges,
+            global_const_str_ranges,
         };
         if heap_limit > 0 {
             exec.budget.set_limit(heap_limit);
@@ -721,6 +903,35 @@ impl<S: FlatStmtSource> KernelExec<S> {
         &self.image
     }
 
+    /// 开启逐语句诊断计时（host 探针专用；生产路径保持 None）。
+    pub fn enable_profile(&mut self) {
+        let fns = self.image.function_count() as usize;
+        self.profile = Some(ProfileData {
+            op_ns: vec![0; 251],
+            op_cnt: vec![0; 251],
+            fn_ns: vec![0; fns],
+            fn_cnt: vec![0; fns],
+        });
+    }
+
+    /// 读取诊断采样；`reset=true` 清零后重新累计。
+    pub fn take_profile(&mut self, reset: bool) -> Option<ProfileData> {
+        let p = self.profile.as_mut()?;
+        let out = ProfileData {
+            op_ns: p.op_ns.clone(),
+            op_cnt: p.op_cnt.clone(),
+            fn_ns: p.fn_ns.clone(),
+            fn_cnt: p.fn_cnt.clone(),
+        };
+        if reset {
+            for v in p.op_ns.iter_mut() { *v = 0; }
+            for v in p.op_cnt.iter_mut() { *v = 0; }
+            for v in p.fn_ns.iter_mut() { *v = 0; }
+            for v in p.fn_cnt.iter_mut() { *v = 0; }
+        }
+        Some(out)
+    }
+
     /// w7-lazy：懒降级钩子需要可变访问语句源（仅用于 call.rs 的 prepare_function；不改 exec 语义）。
     #[inline]
     pub(crate) fn image_mut(&mut self) -> &mut S {
@@ -775,6 +986,16 @@ impl<S: FlatStmtSource> KernelExec<S> {
 
     pub fn cfg(&self) -> ExecConfig {
         self.cfg
+    }
+
+    /// 把被调函数的形参表/缺省表拷进复用 scratch（元数据不可变，容量跨调用保留）。
+    pub(crate) fn stow_func_params(&mut self, fn_id: FnId) {
+        self.call_params_scratch.clear();
+        self.call_defaults_scratch.clear();
+        let params = self.image.func_params(fn_id);
+        self.call_params_scratch.extend_from_slice(params);
+        let defaults = self.image.func_param_defaults(fn_id);
+        self.call_defaults_scratch.extend_from_slice(defaults);
     }
 
     /// 装配 GAMEBASE 常量（`GAMEBASE_*` 伪变量求值源）。
@@ -2414,23 +2635,27 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
     }
 
-    /// 字符串记账：`align8(12 + 2·len)` 字节记到 Strings 类（空串不计）。
-    /// M0 近似：记账累计到下一次 `call_function` 重置（真实按分配器逐次释放留给 R2/R4 接线）。
-    pub(crate) fn charge_string(&mut self, s: &ErbStr) -> Result<(), ErbError> {
-        let bytes = s.buf_bytes();
+    /// 字符串预算预检：按 `align8(12 + 2·len)` 检查单次分配是否会越过当前软上限。
+    ///
+    /// 不再把临时 `ErbStr` 逐次累加进 `Strings` 类：表达式中间值/打印片段的 `ErbStr` 由
+    /// `Rc` 逐条释放，永久字符串（变量/角色/CSV 池）由 `rusera-vm-store` 按池实占增减记账，
+    /// 控制台块结构由 `Console` 类按保留窗口归还。旧实现把每次 `charge_string` 累计到
+    /// `clear_transient_call_state` 才归还，长会话（同一调用跨多个 WAIT/输入等待）里所有已
+    /// 释放的临时串都会永久占账，最终在 eraTW 开局后误报
+    /// `class=3 committed≈1GiB limit=1GiB`。预检仍会在单条字符串把总账顶过软上限时毒化执行器。
+    pub(crate) fn charge_string_bytes(&mut self, bytes: u64) -> Result<(), ErbError> {
         if bytes == 0 {
             return Ok(());
         }
-        match self.budget.try_charge(BudgetClass::Strings, bytes) {
-            Ok(()) => {
-                self.strings_charged += bytes;
-                Ok(())
-            }
-            Err(be) => {
-                self.record_oom(BudgetClass::Strings, &be);
-                Err(self.poison_error())
-            }
+        if let Err(be) = self.budget.check(BudgetClass::Strings, bytes) {
+            self.record_oom(BudgetClass::Strings, &be);
+            return Err(self.poison_error());
         }
+        Ok(())
+    }
+
+    pub(crate) fn charge_string(&mut self, s: &ErbStr) -> Result<(), ErbError> {
+        self.charge_string_bytes(s.buf_bytes())
     }
 
     pub(crate) fn charge_console(&mut self, bytes: u64) -> Result<(), ErbError> {
@@ -2447,7 +2672,84 @@ impl<S: FlatStmtSource> KernelExec<S> {
     /// 提交 Next/Jump/Call/CallTyped 的 pc 与压帧副作用，以及 continue-on-gap 的跳过；
     /// 返回剩余控制转移（穷尽 `Action` 枚举，新增变体不会在子循环被静默忽略）。
     fn dispatch_step(&mut self, pc: StmtIdx) -> Result<StepEffect, ErbError> {
+        if self.profile.is_none() {
+            return self.dispatch_step_inner(pc);
+        }
+        let t0 = std::time::Instant::now();
         let op = self.image.op(pc);
+        let fn_id = self.frames.last().map(|f| f.fn_id as usize).unwrap_or(usize::MAX);
+        let res = self.dispatch_step_inner(pc);
+        let ns = t0.elapsed().as_nanos() as u64;
+        if let Some(p) = self.profile.as_mut() {
+            let oi = op as usize;
+            if oi < p.op_ns.len() {
+                p.op_ns[oi] += ns;
+                p.op_cnt[oi] += 1;
+            }
+            if fn_id < p.fn_ns.len() {
+                p.fn_ns[fn_id] += ns;
+                p.fn_cnt[fn_id] += 1;
+            }
+        }
+        res
+    }
+
+    fn dispatch_step_inner(&mut self, pc: StmtIdx) -> Result<StepEffect, ErbError> {
+        let op = self.image.op(pc);
+        // 动画地图热循环实测 99% 语句集中在这 4 个 op；就地快速分派，绕过函数指针表与
+        // `Action` 大枚举往返（站点不匹配/异常仍回落统一处理路径以保持错误面一致）。
+        match op {
+            OP_ASSIGN => {
+                if let Site::Assign { dst, expr } = self.image.site(pc) {
+                    self.assign(dst, expr)?;
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pc = pc + 1;
+                    }
+                    return Ok(StepEffect::Continue);
+                }
+            }
+            OP_JUMP => {
+                if let Site::Jump { target } = self.image.site(pc) {
+                    if target >= self.image().stmt_count() {
+                        return Err(self.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "jump target out of range",
+                        ));
+                    }
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pc = target;
+                    }
+                    return Ok(StepEffect::Continue);
+                }
+            }
+            OP_JUMP_IF_FALSE => {
+                if let Site::JumpIfFalse { expr, target } = self.image.site(pc) {
+                    if self.eval_bool(expr)? {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc + 1;
+                        }
+                    } else {
+                        if target >= self.image().stmt_count() {
+                            return Err(self.exec_error(
+                                ExecErrorKind::InvalidOperand,
+                                "jump target out of range",
+                            ));
+                        }
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = target;
+                        }
+                    }
+                    return Ok(StepEffect::Continue);
+                }
+            }
+            OP_NOP => {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc + 1;
+                }
+                return Ok(StepEffect::Continue);
+            }
+            _ => {}
+        }
         if op == OP_GAP && self.cfg.continue_on_gap {
             self.record_gap_hit(pc);
             if let Some(f) = self.frames.last_mut() {
@@ -2493,7 +2795,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             }
             crate::dispatch::Action::CallTyped {
                 callee,
-                bindings,
+                mut bindings,
                 dst,
                 ret_str,
                 tail,
@@ -2501,7 +2803,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 if let Some(f) = self.frames.last_mut() {
                     f.pc = pc + 1;
                 }
-                if let Err(e) = self.push_callee_typed(callee, bindings, dst, ret_str, tail) {
+                let res = self.push_callee_typed(callee, &bindings, dst, ret_str, tail);
+                bindings.clear();
+                self.call_bindings_scratch = bindings;
+                if let Err(e) = res {
                     return Err(match e {
                         CallError::Erb(inner) => inner,
                         other => self
@@ -2556,7 +2861,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         // （ProcessRuntime.kt:3573、:5306）；仅灌 ARG/ARGS 类型桶会让 `#DIM DYNAMIC` 具名形参恒 0。
         // 无头部形参名的旧产物仍走类型桶回退。
         let pushed = if !self.image().func_params(fn_id).is_empty() || bindings.is_empty() {
-            self.push_callee_typed(fn_id, bindings, NO_DST, false, false)
+            self.push_callee_typed(fn_id, &bindings, NO_DST, false, false)
         } else {
             let mut values = Vec::with_capacity(bindings.len());
             for b in bindings {
@@ -2592,12 +2897,22 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 );
             }
             steps += 1;
-            let Some(frame) = self.frames.last().copied() else {
-                return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame"));
+            let pc = match self.frames.last() {
+                Some(f) => f.pc,
+                None => {
+                    return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame"))
+                }
             };
-            let pc = frame.pc;
             if pc >= self.image().stmt_count() {
                 return Err(self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range"));
+            }
+            match hot_step!(self, pc) {
+                Ok(true) => {
+                    self.counters.statements += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => return Err(e),
             }
             match self.dispatch_step(pc) {
                 Ok(StepEffect::Continue) => {}
@@ -2694,6 +3009,25 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if pc >= self.image.stmt_count() {
                 let e = self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range");
                 return self.fail(e);
+            }
+            match hot_step!(self, pc) {
+                Ok(true) => {
+                    executed += 1;
+                    budget -= 1;
+                    self.counters.statements += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    if matches!(e, ErbError::Aborted) && self.phase == Phase::Aborted {
+                        return Ok(ExtendedYield::Yield(StepOutcome {
+                            kind: YieldKind::Aborted,
+                            executed,
+                            console_seq: self.next_seq,
+                        }));
+                    }
+                    return self.fail(e);
+                }
             }
             match self.dispatch_step(pc) {
                 Ok(effect) => match effect {

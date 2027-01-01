@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rusera_vm_exec::KeywordTables;
-use rusera_vm_ports::host_state::{CharCsvIntField, CharCsvStrField, CharacterPort};
+use rusera_vm_ports::host_state::{CharCsvIntField, CharCsvStrField, CharaCsvSnapshot, CharacterPort};
 use rusera_vm_store::VariableSizes;
 use rusera_vm_types::{CodeErrorKind, ErbError, ErbStr};
 
@@ -768,5 +768,49 @@ impl CharacterPort for FsCharacterPort {
             )));
         }
         Ok(t.int_vals[slot].get(&idx).copied().unwrap_or(0))
+    }
+
+    fn csv_snapshot(&mut self, no: i64, _is_sp: i64) -> Result<Option<CharaCsvSnapshot>, ErbError> {
+        let Some(t) = self.templates.get(&no) else {
+            return Ok(None);
+        };
+        let opt = |s: &str| {
+            if s.is_empty() {
+                None
+            } else {
+                Some(ErbStr::from_str(s))
+            }
+        };
+        const SLOTS: [(usize, CharCsvIntField); 9] = [
+            (3, CharCsvIntField::Base),
+            (2, CharCsvIntField::Abl),
+            (0, CharCsvIntField::Mark),
+            (1, CharCsvIntField::Exp),
+            (5, CharCsvIntField::Relation),
+            (4, CharCsvIntField::Talent),
+            (6, CharCsvIntField::CFlag),
+            (7, CharCsvIntField::Equip),
+            (8, CharCsvIntField::Juel),
+        ];
+        let mut int_vals = Vec::new();
+        for (slot, field) in SLOTS {
+            for (&idx, &v) in &t.int_vals[slot] {
+                int_vals.push((field, idx, v));
+            }
+        }
+        let mut cstr: Vec<(i64, ErbStr)> = Vec::new();
+        for (&idx, s) in &t.cstr {
+            if !s.is_empty() {
+                cstr.push((idx, ErbStr::from_str(s)));
+            }
+        }
+        Ok(Some(CharaCsvSnapshot {
+            name: opt(&t.name),
+            callname: opt(&t.callname),
+            nickname: opt(&t.nickname),
+            mastername: opt(&t.mastername),
+            int_vals,
+            cstr,
+        }))
     }
 }

@@ -28,7 +28,7 @@ pub(crate) enum ArgBinding {
 /// 形参绑定预计算结果：类型转换、默认值补齐、REF 目标解析与界检全部在
 /// 「释放旧帧/申请新帧预算」之前完成；实际写槽只做无界检的落位。这样尾调换帧
 /// 不会出现半新半旧，也不会在绑定失败时泄漏已扣但未压帧的 Variables 预算。
-enum BoundParam {
+pub(crate) enum BoundParam {
     LocalInt(u32, i64),
     LocalStr(u32, ErbStr),
     ArgInt(u32, i64),
@@ -38,6 +38,17 @@ enum BoundParam {
     SysInt(u32, i64),
     SysStr(u32, ErbStr),
     Ref(RefAlias),
+}
+
+/// 被调函数的标量形状快照：帧布局/参数绑定只需要这几个数，不再每调用一次就深克隆
+/// 整份 `FuncMeta`（连同 name String 与 defaults Vec）。
+#[derive(Clone, Copy)]
+pub(crate) struct CalleeShape {
+    entry: u32,
+    local_int: u32,
+    local_str: u32,
+    arg_int: u32,
+    arg_str: u32,
 }
 
 /// 新帧在扁平 arena 中的起点/容量与已记 Variables 字节；由
@@ -140,15 +151,22 @@ impl<S: FlatStmtSource> KernelExec<S> {
         Ok(())
     }
 
-    /// 取已校验目标的元数据快照并确认 `entry` 在语句表内。调用方先在旧帧上下文完成
-    /// 深度/REF 预检，再取本快照，以维持原有错误优先级。
-    fn clone_callee_meta(&mut self, fn_id: FnId) -> Result<FuncMeta, CallError> {
-        let meta = self.image().func(fn_id).clone();
-        if meta.entry >= self.image().stmt_count() {
+    /// 取已校验目标的标量形状快照并确认 `entry` 在语句表内。调用方先在旧帧上下文完成
+    /// 深度/REF 预检，再取本快照，以维持原有错误优先级；快照只复制标量，零堆分配。
+    fn callee_shape(&mut self, fn_id: FnId) -> Result<CalleeShape, CallError> {
+        let f = self.image().func(fn_id);
+        let shape = CalleeShape {
+            entry: f.entry,
+            local_int: f.local_int,
+            local_str: f.local_str,
+            arg_int: f.arg_int,
+            arg_str: f.arg_str,
+        };
+        if shape.entry >= self.image().stmt_count() {
             let e = self.exec_error(ExecErrorKind::InvalidOperand, "function entry out of range");
             return self.fail(e);
         }
-        Ok(meta)
+        Ok(shape)
     }
 
     /// 把已记账的新帧压入调用栈：Frame 布局/初值字段单源，两条压帧通路只差
@@ -157,22 +175,41 @@ impl<S: FlatStmtSource> KernelExec<S> {
     fn push_callee_frame(
         &mut self,
         fn_id: FnId,
-        meta: &FuncMeta,
+        shape: &CalleeShape,
         arena: ChargedArena,
         ret_dst: u32,
         ret_str: bool,
     ) {
+        let (mut ci_lo, mut ci_hi, mut cs_lo, mut cs_hi) = (0u64, 0u64, 0u64, 0u64);
+        for &(base, len, is_str) in self.image().private_const_locals(fn_id) {
+            if base >= 128 || len == 0 {
+                continue;
+            }
+            let end = base.saturating_add(len).min(128);
+            let (lo, hi) = if is_str {
+                (&mut cs_lo, &mut cs_hi)
+            } else {
+                (&mut ci_lo, &mut ci_hi)
+            };
+            for slot in base..end {
+                if slot < 64 {
+                    *lo |= 1u64 << slot;
+                } else {
+                    *hi |= 1u64 << (slot - 64);
+                }
+            }
+        }
         self.frames.push(Frame {
             fn_id,
-            pc: meta.entry,
+            pc: shape.entry,
             int_base: arena.base_int,
-            int_len: meta.local_int,
+            int_len: shape.local_int,
             str_base: arena.base_str,
-            str_len: meta.local_str,
+            str_len: shape.local_str,
             arg_int_base: arena.arg_int_base,
-            arg_int_len: meta.arg_int,
+            arg_int_len: shape.arg_int,
             arg_str_base: arena.arg_str_base,
-            arg_str_len: meta.arg_str,
+            arg_str_len: shape.arg_str,
             ret_dst,
             ret_str,
             tail_skip: 0,
@@ -182,6 +219,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
             ref_len: 0,
             float_base: arena.base_float,
             float_len: arena.local_float,
+            const_int_lo: ci_lo,
+            const_int_hi: ci_hi,
+            const_str_lo: cs_lo,
+            const_str_hi: cs_hi,
         });
     }
 
@@ -206,7 +247,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
             );
             return self.fail(e);
         }
-        let meta = self.clone_callee_meta(fn_id)?;
+        let shape = self.callee_shape(fn_id)?;
+        let meta = self.image().func(fn_id).clone();
         let params: Vec<ParamSlot> = self.image().func_params(fn_id).to_vec();
         let (ints, strs, ignored) = if params.is_empty() {
             // 无位置形参表的旧镜像才走按类型分桶回退。
@@ -218,19 +260,19 @@ impl<S: FlatStmtSource> KernelExec<S> {
             // 有形参表时只初始化桶，随后按位 prepare/apply 一次写入；不再先按类型
             // 分桶又按位覆写（会重复计 extra_args_ignored / 重复字符串记账）。
             (
-                vec![0; meta.arg_int as usize],
-                vec![ErbStr::empty(); meta.arg_str as usize],
+                vec![0; shape.arg_int as usize],
+                vec![ErbStr::empty(); shape.arg_str as usize],
                 args.len().saturating_sub(params.len()) as u64,
             )
         };
         self.counters.extra_args_ignored += ignored;
-        let arena = self.alloc_callee_arenas(fn_id, &meta)?;
+        let arena = self.alloc_callee_arenas(fn_id, &shape)?;
         self.args_int.extend_from_slice(&ints);
         self.args_str.extend(strs);
         // 先压帧再落形参：后续 prepare/apply 的任一失败都走 `self.fail`，此时
         // `release_frames()` 必须能看到本帧的 `charged_vars` 才能回收预算与 arena。
         // （旧顺序在绑定失败时尚未压帧，每次错误净泄漏 8×(local+arg+float) 字节。）
-        self.push_callee_frame(fn_id, &meta, arena, dst, false);
+        self.push_callee_frame(fn_id, &shape, arena, dst, false);
         // 与 `push_callee_typed` 共用「目标校验/类型转换（prepare_value_param）+
         // 落槽（apply_bound_param）」；按值通路只处理实际传入位，未传位保持桶初值且
         // 不触碰 Global/Sys（等价于旧 bind_private_param 的逐位跳过）。未声明形参表时
@@ -242,7 +284,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 p.target,
                 Some(&binding),
                 None,
-                &meta,
+                &shape,
                 "private parameter index out of range",
             )?;
             let _ = self.apply_bound_param(prepared, arena)?;
@@ -257,7 +299,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
     fn alloc_callee_arenas(
         &mut self,
         fn_id: FnId,
-        meta: &FuncMeta,
+        shape: &CalleeShape,
     ) -> Result<ChargedArena, CallError> {
         let base_int = self.locals_int.len() as u32;
         let base_str = self.locals_str.len() as u32;
@@ -265,11 +307,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let local_float = self.image().func_local_float(fn_id);
         let arg_int_base = self.args_int.len() as u32;
         let arg_str_base = self.args_str.len() as u32;
-        let charged: u64 = 8 * (meta.local_int as u64
-            + meta.local_str as u64
+        let charged: u64 = 8 * (shape.local_int as u64
+            + shape.local_str as u64
             + local_float as u64
-            + meta.arg_int as u64
-            + meta.arg_str as u64);
+            + shape.arg_int as u64
+            + shape.arg_str as u64);
         if charged > 0 {
             if let Err(be) = self.budget.try_charge(BudgetClass::Variables, charged) {
                 self.record_oom(BudgetClass::Variables, &be);
@@ -278,24 +320,30 @@ impl<S: FlatStmtSource> KernelExec<S> {
             }
         }
         self.locals_int
-            .resize(base_int as usize + meta.local_int as usize, 0);
+            .resize(base_int as usize + shape.local_int as usize, 0);
         self.locals_str
-            .resize(base_str as usize + meta.local_str as usize, ErbStr::empty());
+            .resize(base_str as usize + shape.local_str as usize, ErbStr::empty());
         self.locals_float
             .resize(base_float as usize + local_float as usize, 0.0);
         // 纯私有局部量帧初值落槽（镜像全局 dims 装载初值口径）；CONST 区间由写路径保护。
-        let int_init: Vec<(u32, i64)> = self.image().private_int_init(fn_id).to_vec();
-        let str_init: Vec<(u32, String)> = self.image().private_str_init(fn_id).to_vec();
-        for (slot, v) in &int_init {
-            let idx = base_int as usize + *slot as usize;
+        // 热路径不复制整个初值表 Vec：空表（绝大多数函数）零分配零触碰，非空表逐项按值搬运。
+        let int_init_len = self.image().private_int_init(fn_id).len();
+        for i in 0..int_init_len {
+            let (slot, v) = self.image().private_int_init(fn_id)[i];
+            let idx = base_int as usize + slot as usize;
             if idx < self.locals_int.len() {
-                self.locals_int[idx] = *v;
+                self.locals_int[idx] = v;
             }
         }
-        for (slot, s) in &str_init {
-            let idx = base_str as usize + *slot as usize;
+        let str_init_len = self.image().private_str_init(fn_id).len();
+        for i in 0..str_init_len {
+            let (slot, s) = {
+                let (slot, s) = &self.image().private_str_init(fn_id)[i];
+                (*slot, s.clone())
+            };
+            let idx = base_str as usize + slot as usize;
             if idx < self.locals_str.len() {
-                self.locals_str[idx] = ErbStr::from_str(s);
+                self.locals_str[idx] = ErbStr::from_str(&s);
             }
         }
         self.apply_local_init(fn_id, base_int, base_str);
@@ -326,13 +374,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
     pub(crate) fn push_callee_typed(
         &mut self,
         fn_id: FnId,
-        bindings: Vec<ArgBinding>,
+        bindings: &[ArgBinding],
         dst: u32,
         ret_str: bool,
         tail: bool,
     ) -> Result<(), CallError> {
         self.ensure_callee_prepared(fn_id)?;
-        let meta = self.clone_callee_meta(fn_id)?;
+        let shape = self.callee_shape(fn_id)?;
         // 尾调（_CALL/_CALL_BY_NAME 的 JUMP 位）：命中后直接复用当前栈深度替换本帧，
         // 不增加 depth / max_depth，也不占第二份 Variables。真正弹出并释放旧帧发生在
         // 所有实参（含 REF 目标）按旧帧上下文解析成功之后，见下方。
@@ -349,16 +397,26 @@ impl<S: FlatStmtSource> KernelExec<S> {
             }
             None
         };
-        let params: Vec<ParamSlot> = self.image().func_params(fn_id).to_vec();
-        let defaults: Vec<Option<ParamDefault>> = self.image().func_param_defaults(fn_id).to_vec();
+        // 形参表/缺省表/预计算结果全部复用 KernelExec 的 scratch Vec，热路径零堆分配。
+        self.stow_func_params(fn_id);
+        let params = std::mem::take(&mut self.call_params_scratch);
+        let defaults = std::mem::take(&mut self.call_defaults_scratch);
+        let mut prepared = std::mem::take(&mut self.call_prepared_scratch);
+        prepared.clear();
         if bindings.len() > params.len() {
             self.counters.extra_args_ignored += (bindings.len() - params.len()) as u64;
         }
         // 绑定阶段：类型/参数下标/REF 归属全部在旧帧仍有效、尚未扣新预算时完成。
         let caller = self.frames.last().copied();
-        let prepared = self.prepare_typed_params(
-            fn_id, &meta, &params, &defaults, &bindings, caller.as_ref(),
-        )?;
+        let prep = self.prepare_typed_params(
+            fn_id, &shape, &params, &defaults, bindings, caller.as_ref(), &mut prepared,
+        );
+        self.call_params_scratch = params;
+        self.call_defaults_scratch = defaults;
+        if let Err(e) = prep {
+            self.call_prepared_scratch = prepared;
+            return Err(e);
+        }
 
         // 原地换帧：先弹出并完整释放被替换帧（Variables、局部 arena、循环、REF 别名、
         // float/args 窗口），随后把新帧分配到同一栈深度与同一 arena 起点。
@@ -366,21 +424,31 @@ impl<S: FlatStmtSource> KernelExec<S> {
             self.frames.pop();
             self.release_frame_storage(old);
         }
-        let arena = self.alloc_callee_arenas(fn_id, &meta)?;
+        let arena = self.alloc_callee_arenas(fn_id, &shape)?;
         self.args_int
-            .extend(std::iter::repeat(0).take(meta.arg_int as usize));
+            .extend(std::iter::repeat(0).take(shape.arg_int as usize));
         self.args_str
-            .extend(std::iter::repeat_with(ErbStr::empty).take(meta.arg_str as usize));
+            .extend(std::iter::repeat_with(ErbStr::empty).take(shape.arg_str as usize));
 
         // W9-REF：本帧的别名区间从当前 arena 末尾开始；别名已在绑定阶段解析完，
         // 先压帧再落参数，后续系统形参写失败由 fail() 按本帧 charged_vars 完整回收。
         let ret_dst = replaced.map(|f| f.ret_dst).unwrap_or(dst);
-        self.push_callee_frame(fn_id, &meta, arena, ret_dst, ret_str);
+        self.push_callee_frame(fn_id, &shape, arena, ret_dst, ret_str);
         let mut ref_len = 0u32;
-        for bound in prepared {
-            if self.apply_bound_param(bound, arena)? {
-                ref_len += 1;
+        let mut apply_err = None;
+        for bound in prepared.drain(..) {
+            match self.apply_bound_param(bound, arena) {
+                Ok(true) => ref_len += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    apply_err = Some(e);
+                    break;
+                }
             }
+        }
+        self.call_prepared_scratch = prepared;
+        if let Some(e) = apply_err {
+            return Err(e);
         }
         if let Some(frame) = self.frames.last_mut() {
             frame.ref_len = ref_len;
@@ -396,13 +464,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
     fn prepare_typed_params(
         &mut self,
         fn_id: FnId,
-        meta: &FuncMeta,
+        shape: &CalleeShape,
         params: &[ParamSlot],
         defaults: &[Option<ParamDefault>],
         bindings: &[ArgBinding],
         caller: Option<&Frame>,
-    ) -> Result<Vec<BoundParam>, CallError> {
-        let mut prepared = Vec::with_capacity(params.len());
+        out: &mut Vec<BoundParam>,
+    ) -> Result<(), CallError> {
         for (i, p) in params.iter().enumerate() {
             let bound = bindings.get(i);
             let default = defaults.get(i).copied().flatten();
@@ -411,19 +479,20 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     let e = self.exec_error(ExecErrorKind::Internal, "REF argument without a caller frame");
                     return self.fail(e);
                 };
-                let alias = self.resolve_ref_param(fn_id, meta, i, p, bound, caller)?;
-                prepared.push(BoundParam::Ref(alias));
+                let alias = self.resolve_ref_param(fn_id, shape, i, p, bound, caller)?;
+                out.push(BoundParam::Ref(alias));
                 continue;
             }
-            prepared.push(self.prepare_value_param(
+            let prepared = self.prepare_value_param(
                 p.target,
                 bound,
                 default,
-                meta,
+                shape,
                 "parameter index out of range",
-            )?);
+            )?;
+            out.push(prepared);
         }
-        Ok(prepared)
+        Ok(())
     }
 
     /// 值形参（非 REF）的目标校验/类型转换/默认值补齐单源：`prepare_typed_params`
@@ -434,7 +503,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         target: ParamTarget,
         bound: Option<&ArgBinding>,
         default: Option<ParamDefault>,
-        meta: &FuncMeta,
+        shape: &CalleeShape,
         oob_msg: &'static str,
     ) -> Result<BoundParam, CallError> {
         macro_rules! out_of_range {
@@ -446,42 +515,42 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let item = match target {
             ParamTarget::ArgInt(n) => {
                 let v = self.bind_int_param_value(bound, default)?;
-                if n >= meta.arg_int {
+                if n >= shape.arg_int {
                     out_of_range!();
                 }
                 BoundParam::ArgInt(n, v)
             }
             ParamTarget::ArgStr(n) => {
                 let s = self.bind_str_param_value(bound, default)?;
-                if n >= meta.arg_str {
+                if n >= shape.arg_str {
                     out_of_range!();
                 }
                 BoundParam::ArgStr(n, s)
             }
             ParamTarget::Var(VarRef::LocalInt(i)) => {
                 let v = self.bind_int_param_value(bound, default)?;
-                if i >= meta.local_int {
+                if i >= shape.local_int {
                     out_of_range!();
                 }
                 BoundParam::LocalInt(i, v)
             }
             ParamTarget::Var(VarRef::LocalStr(i)) => {
                 let s = self.bind_str_param_value(bound, default)?;
-                if i >= meta.local_str {
+                if i >= shape.local_str {
                     out_of_range!();
                 }
                 BoundParam::LocalStr(i, s)
             }
             ParamTarget::Var(VarRef::ArgInt(i)) => {
                 let v = self.bind_int_param_value(bound, default)?;
-                if i >= meta.arg_int {
+                if i >= shape.arg_int {
                     out_of_range!();
                 }
                 BoundParam::ArgInt(i, v)
             }
             ParamTarget::Var(VarRef::ArgStr(i)) => {
                 let s = self.bind_str_param_value(bound, default)?;
-                if i >= meta.arg_str {
+                if i >= shape.arg_str {
                     out_of_range!();
                 }
                 BoundParam::ArgStr(i, s)
@@ -608,31 +677,44 @@ impl<S: FlatStmtSource> KernelExec<S> {
     fn resolve_ref_param(
         &mut self,
         fn_id: FnId,
-        meta: &FuncMeta,
+        shape: &CalleeShape,
         pos: usize,
         p: &ParamSlot,
         bound: Option<&ArgBinding>,
         caller: &Frame,
     ) -> Result<RefAlias, CallError> {
         // 1) 实参必须是以变量名形式传来的 RefArg（present=true）；省略/右值都不行。
-        let name = match bound {
+        // 名字热路径：ASCII 单元先拷进栈缓冲，避免每次 REF 绑定都分配 UTF-16→String。
+        let mut name_buf = [0u8; 128];
+        let owned_name: String;
+        let name: &str = match bound {
             Some(ArgBinding::RefArg(sid)) => {
                 let sid = *sid;
                 if sid >= self.image().string_count() {
                     let e = self.exec_error(ExecErrorKind::InvalidOperand, "REF argument name string out of range");
                     return self.fail(e);
                 }
-                let units = self.image().string(sid).to_vec();
-                String::from_utf16_lossy(&units)
+                let units = self.image().string(sid);
+                if units.len() <= name_buf.len() && units.iter().all(|&u| u < 128) {
+                    for (i, &u) in units.iter().enumerate() {
+                        name_buf[i] = u as u8;
+                    }
+                    std::str::from_utf8(&name_buf[..units.len()]).expect("ASCII 单元已逐字节写入")
+                } else {
+                    owned_name = String::from_utf16_lossy(units);
+                    &owned_name
+                }
             }
-            Some(ArgBinding::RefArgName(name)) => name.clone(),
+            Some(ArgBinding::RefArgName(name)) => name.as_str(),
             Some(ArgBinding::Value(_)) => {
-                let msg = format!("@{}(...) 的第 {} 个参数必须是引用形式的变量", meta.name, pos + 1);
+                let cname = self.image().func(fn_id).name.clone();
+                let msg = format!("@{}(...) 的第 {} 个参数必须是引用形式的变量", cname, pos + 1);
                 let e = self.exec_error(ExecErrorKind::InvalidOperand, &msg);
                 return self.fail(e);
             }
             Some(ArgBinding::Omitted) | None => {
-                let msg = format!("@{}(...) 的第 {} 个 REF 参数不能省略", meta.name, pos + 1);
+                let cname = self.image().func(fn_id).name.clone();
+                let msg = format!("@{}(...) 的第 {} 个 REF 参数不能省略", cname, pos + 1);
                 let e = self.exec_error(ExecErrorKind::InvalidOperand, &msg);
                 return self.fail(e);
             }
@@ -643,7 +725,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
             _ => None,
         };
         let Some(formal) = formal else {
-            let msg = format!("@{}(...) 的第 {} 个 REF 形参缺少声明元数据", meta.name, pos + 1);
+            let cname = self.image().func(fn_id).name.clone();
+            let msg = format!("@{}(...) 的第 {} 个 REF 形参缺少声明元数据", cname, pos + 1);
             let e = self.exec_error(ExecErrorKind::InvalidOperand, &msg);
             return self.fail(e);
         };
@@ -704,7 +787,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
         // 不做静态 rank 比对；但「数组通道 + 标量实参」的 RequireArray 硬拒不受此影响（铁律①）。
         let dynamic_formal = formal.rank == 0 || formal.len == 0;
         if !scalar_formal && nv.rank == 0 {
-            let msg = format!("@{}(...) 的第 {} 个 REF 形参需要数组实参", meta.name, pos + 1);
+            let cname = self.image().func(fn_id).name.clone();
+            let msg = format!("@{}(...) 的第 {} 个 REF 形参需要数组实参", cname, pos + 1);
             let e = self.exec_error(ExecErrorKind::InvalidOperand, &msg);
             return self.fail(e);
         }
@@ -729,12 +813,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
             ParamTarget::Var(VarRef::LocalInt(b)) if !p.is_str => b,
             ParamTarget::Var(VarRef::LocalStr(b)) if p.is_str => b,
             _ => {
-                let msg = format!("@{}(...) 的第 {} 个 REF 形参绑定目标不是动态局部变量", meta.name, pos + 1);
+                let cname = self.image().func(fn_id).name.clone();
+                let msg = format!("@{}(...) 的第 {} 个 REF 形参绑定目标不是动态局部变量", cname, pos + 1);
                 let e = self.exec_error(ExecErrorKind::InvalidOperand, &msg);
                 return self.fail(e);
             }
         };
-        let limit = if p.is_str { meta.local_str } else { meta.local_int };
+        let limit = if p.is_str { shape.local_str } else { shape.local_int };
         if slot >= limit {
             let e = self.exec_error(ExecErrorKind::Internal, "REF formal span out of frame bounds");
             return self.fail(e);
@@ -1163,10 +1248,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         self.skip_print = false;
         self.save_skip = false;
         self.float_result = None;
-        if self.strings_charged > 0 {
-            self.budget.release(BudgetClass::Strings, self.strings_charged);
-            self.strings_charged = 0;
-        }
+        // 临时串不再累计记入 Strings 预算（见 charge_string_bytes）；永久串由 store/console 按实占归还。
     }
 
     /// 复位调用级状态（清帧/arena，释放变量与字符串记账；保留控制台与全局变量与统计）。
@@ -1235,6 +1317,7 @@ mod ref_forward_tests {
             arg_int_base: 0, arg_int_len: 0, arg_str_base: 0, arg_str_len: 0,
             ret_dst: NO_DST, ret_str: false, tail_skip: 0, charged_vars: 0,
             loop_base: 0, ref_base: 0, ref_len: 1, float_base: 0, float_len: 0,
+            const_int_lo: 0, const_int_hi: 0, const_str_lo: 0, const_str_hi: 0,
         };
         let private = NamedVar {
             kind: VAR_LOCAL_INT, base: 1, len: 1, rank: 0, dims: [0; 3], is_str: false,
@@ -1278,6 +1361,7 @@ mod ref_forward_tests {
             arg_int_base: 0, arg_int_len: 0, arg_str_base: 0, arg_str_len: 0,
             ret_dst: NO_DST, ret_str: false, tail_skip: 0, charged_vars: 0,
             loop_base: 0, ref_base: 0, ref_len: 0, float_base: 0, float_len: 0,
+            const_int_lo: 0, const_int_hi: 0, const_str_lo: 0, const_str_hi: 0,
         };
         let local = exec.special_local_ref_var("LOCAL", &caller).unwrap();
         assert_eq!((local.len, local.dims[0]), (8, 8));

@@ -93,11 +93,24 @@ fn from_shell_owned_matches_owned_pool_lazy() {
         AdaptedImage::from_owned_image_program(&image, full_owned, GlobalPlan::default())
             .expect("owned adapt");
     let mapped_pool = Arc::new(image.mapped_stmt_pool().expect("mapped pool"));
-    let shell = image.decoded_lazy_shell().expect("shell").into_owned();
+    let mapped_expr = Arc::new(image.mapped_expr_pool().expect("mapped expr pool"));
+    let shell = image
+        .decoded_lazy_shell_compact()
+        .expect("compact shell")
+        .into_owned();
     assert!(shell.stmts.as_ref().unwrap().stmts.is_empty());
-    let mut shell_adapted =
-        AdaptedImage::from_shell_owned(&image, shell, GlobalPlan::default(), mapped_pool)
-            .expect("shell adapt");
+    assert!(shell.stmts.as_ref().unwrap().nodes.is_empty());
+    if let Some(ep) = shell.exprs.as_ref() {
+        assert!(ep.nodes.is_empty());
+    }
+    let mut shell_adapted = AdaptedImage::from_shell_owned_with_expr(
+        &image,
+        shell,
+        GlobalPlan::default(),
+        mapped_pool,
+        Some(mapped_expr),
+    )
+    .expect("compact shell adapt");
 
     let n_funcs = image.decoded().unwrap().functions.len();
     for fi in 0..n_funcs as u32 {

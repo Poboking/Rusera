@@ -25,6 +25,226 @@ use crate::MAX_STATIC_INDEX;
 use crate::OP_PRINT;
 use crate::OP_PRINTV;
 use crate::OP_THROW;
+use rusera_vm_ir::program::{ArgBody, Stmt, StmtBody};
+
+/// 表达式节点只读视图：owned/内存路径直接借用节点切片；磁盘惰性路径按函数局部解码
+/// 为稀疏 `StmtNodeArena`（全局节点下标空间不变，子节点下标仍指向同一下标）。
+#[derive(Clone, Copy)]
+pub(crate) enum ExprLookup<'a> {
+    Slice(&'a [ExprNode]),
+    Local(&'a StmtNodeArena),
+    /// 段 3 节点挂在 MappedStmtPool 上按函数局部解码；未构建局部 arena 时拒绝访问。
+    Absent,
+}
+
+impl<'a> ExprLookup<'a> {
+    #[inline]
+    pub(crate) fn get(self, idx: usize) -> Option<&'a ExprNode> {
+        match self {
+            ExprLookup::Slice(s) => s.get(idx),
+            ExprLookup::Local(a) => a.get(idx),
+            ExprLookup::Absent => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            ExprLookup::Slice(s) => s.len(),
+            ExprLookup::Local(a) => a.len(),
+            ExprLookup::Absent => 0,
+        }
+    }
+}
+
+/// 表达式节点访问的统一抽象（切片 / 局部稀疏 arena）。
+pub(crate) trait ExprNodeLookup {
+    fn node_at(&self, idx: usize) -> Option<&ExprNode>;
+}
+
+impl ExprNodeLookup for [ExprNode] {
+    #[inline]
+    fn node_at(&self, idx: usize) -> Option<&ExprNode> {
+        self.get(idx)
+    }
+}
+
+impl ExprNodeLookup for Vec<ExprNode> {
+    #[inline]
+    fn node_at(&self, idx: usize) -> Option<&ExprNode> {
+        self.get(idx)
+    }
+}
+
+impl<'a> ExprNodeLookup for ExprLookup<'a> {
+    #[inline]
+    fn node_at(&self, idx: usize) -> Option<&ExprNode> {
+        self.get(idx)
+    }
+}
+
+/// 单函数局部表达式节点 arena（仅保留本函数语句可达的段 3 节点）。
+///
+/// mmap 惰性路径不再把段 3 全量 `Vec<ExprNode>`（~200 MB）常驻；每个函数首次降级时
+/// 从 `MappedStmtPool` 按需解码其语句引用的节点及其子节点，降级结束即释放。
+pub(crate) struct StmtNodeArena {
+    sorted: Vec<(u32, ExprNode)>,
+}
+
+impl StmtNodeArena {
+    fn build_inner(
+        node_count: u32,
+        roots: &[u32],
+        decode: &mut dyn FnMut(u32) -> Result<ExprNode, String>,
+    ) -> Result<Self, String> {
+        let mut seen: std::collections::HashSet<u32> =
+            std::collections::HashSet::with_capacity(roots.len());
+        let mut stack: Vec<u32> = Vec::with_capacity(roots.len());
+        for &r in roots {
+            if r < node_count && seen.insert(r) {
+                stack.push(r);
+            }
+        }
+        let mut sorted: Vec<(u32, ExprNode)> = Vec::with_capacity(seen.len());
+        while let Some(idx) = stack.pop() {
+            let node = decode(idx)?;
+            for child in node.child_indices() {
+                if child < node_count && seen.insert(child) {
+                    stack.push(child);
+                }
+            }
+            sorted.push((idx, node));
+        }
+        sorted.sort_by_key(|(k, _)| *k);
+        Ok(Self { sorted })
+    }
+
+    pub(crate) fn build(
+        pool: &rusera_vm_ir::MappedStmtPool,
+        stmts: &[(u32, Stmt)],
+    ) -> Result<Self, String> {
+        let node_count = pool.node_count();
+        let mut roots: Vec<u32> = Vec::new();
+        for (_, st) in stmts {
+            collect_stmt_node_roots(st, node_count, &mut roots);
+        }
+        let mut decode = |idx: u32| pool.decode_node(idx);
+        Self::build_inner(node_count, &roots, &mut decode)
+    }
+
+    pub(crate) fn build_expr(
+        pool: &rusera_vm_ir::MappedExprPool,
+        roots: &[u32],
+    ) -> Result<Self, String> {
+        let node_count = pool.node_count();
+        let mut decode = |idx: u32| pool.decode_node(idx);
+        Self::build_inner(node_count, roots, &mut decode)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<&ExprNode> {
+        let key = u32::try_from(idx).ok()?;
+        self.sorted
+            .binary_search_by_key(&key, |(k, _)| *k)
+            .ok()
+            .map(|pos| &self.sorted[pos].1)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.sorted.len()
+    }
+}
+
+fn push_node_root(out: &mut Vec<u32>, idx: u32, node_count: u32) {
+    if idx != u32::MAX && idx < node_count {
+        out.push(idx);
+    }
+}
+
+/// 收集一条语句引用的段 3 表达式根下标（字段归属与 `private_owner::collect_stmt` 同口径）。
+fn collect_stmt_node_roots(stmt: &Stmt, node_count: u32, out: &mut Vec<u32>) {
+    match &stmt.body {
+        StmtBody::Assign { dest, .. } => push_node_root(out, *dest, node_count),
+        StmtBody::One(v) => {
+            // 12 ELSE_IF / 15 SELECT_CASE / 23 WHILE / 26 LOOP / 33 RETURN_F 的 One 是表达式；
+            // 5 JUMP / 6 CALL / 7 CALL_F / 9 METHOD / 37 DATA 是名/标签串下标。
+            if matches!(stmt.tag, 12 | 15 | 23 | 26 | 33) {
+                push_node_root(out, *v, node_count);
+            }
+        }
+        StmtBody::If { cond, .. } => push_node_root(out, *cond, node_count),
+        StmtBody::Case(items) => {
+            for it in items {
+                push_node_root(out, it.left, node_count);
+                push_node_root(out, it.right, node_count);
+            }
+        }
+        StmtBody::Returns(vs) => {
+            for v in vs {
+                push_node_root(out, *v, node_count);
+            }
+        }
+        StmtBody::FuncLabel { .. }
+        | StmtBody::GotoLabel { .. }
+        | StmtBody::Sharp { .. }
+        | StmtBody::Print { .. }
+        | StmtBody::NoFields => {}
+    }
+    if let Some(arg) = &stmt.arg {
+        collect_arg_node_roots(&arg.body, node_count, out);
+    }
+}
+
+fn collect_arg_node_roots(body: &ArgBody, node_count: u32, out: &mut Vec<u32>) {
+    let mut push = |v: u32| push_node_root(out, v, node_count);
+    match body {
+        ArgBody::Void => {}
+        ArgBody::One(v) => push(*v),
+        ArgBody::ExprList(vs) => vs.iter().for_each(|v| push(*v)),
+        ArgBody::Types(vs) => vs.iter().for_each(|(_, v)| push(*v)),
+        ArgBody::VarArray { tail, .. } => push(*tail),
+        ArgBody::Bit { dest, exprs } => {
+            push(*dest);
+            exprs.iter().for_each(|v| push(*v));
+        }
+        ArgBody::Cases(items) => {
+            for it in items {
+                push(it.left);
+                push(it.right);
+            }
+        }
+        ArgBody::Ref { src_term, .. } => push(*src_term),
+        ArgBody::ArraySort { dest, .. } => push(*dest),
+        ArgBody::Call { args, .. } => args.iter().for_each(|v| push(*v)),
+        ArgBody::DtColumn { exprs, .. } => exprs.iter().for_each(|v| push(*v)),
+        ArgBody::PrintImg { parts, .. } => {
+            if let Some(parts) = parts {
+                for (v, _) in parts {
+                    push(*v);
+                }
+            }
+        }
+        ArgBody::Shape(vs) => vs.iter().for_each(|(v, _)| push(*v)),
+        ArgBody::SaveVar { term, .. } => push(*term),
+        ArgBody::Set { dest, term, .. } => {
+            push(*dest);
+            push(*term);
+        }
+        ArgBody::SetArray { dest, exprs, .. } => {
+            push(*dest);
+            exprs.iter().for_each(|v| push(*v));
+        }
+        ArgBody::SortChara { key, .. } => push(*key),
+        ArgBody::Times { dest, .. } => push(*dest),
+        ArgBody::HtmlLineEnd { term, .. } => push(*term),
+        ArgBody::U32x2(vs) => vs.iter().for_each(|v| push(*v)),
+        ArgBody::U32x3(vs) => vs.iter().for_each(|v| push(*v)),
+        ArgBody::U32x4(vs) => vs.iter().for_each(|v| push(*v)),
+        ArgBody::U32x5(vs) => vs.iter().for_each(|v| push(*v)),
+        ArgBody::U32x6(vs) => vs.iter().for_each(|v| push(*v)),
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Scan {
@@ -36,10 +256,13 @@ pub(crate) struct Scan {
     pub(crate) max_return: u32,
 }
 
-pub(crate) fn static_index(nodes: &[ExprNode], indices: &[u32]) -> Result<u32, String> {
+pub(crate) fn static_index<L: ExprNodeLookup + ?Sized>(
+    nodes: &L,
+    indices: &[u32],
+) -> Result<u32, String> {
     match indices.len() {
         0 => Ok(0),
-        1 => match nodes.get(indices[0] as usize) {
+        1 => match nodes.node_at(indices[0] as usize) {
             Some(ExprNode::IntLiteral { value, .. })
                 if *value >= 0 && *value <= MAX_STATIC_INDEX as i64 =>
             {
@@ -102,8 +325,8 @@ pub(crate) fn flatten_row_major<E>(
 /// `dims` 为空表示一维（单下标，上限 `MAX_STATIC_INDEX`）；非空时按声明维度逐维校验并
 /// 以行主序展平（C# 多维数组 `[,,]` 的行主序布局）。非整数字面量下标属于运行期求值，
 /// 由 exec 的计算型寻址支持，当前显式 `Unsupported`。
-pub(crate) fn static_flat_index(
-    nodes: &[ExprNode],
+pub(crate) fn static_flat_index<L: ExprNodeLookup + ?Sized>(
+    nodes: &L,
     indices: &[u32],
     dims: &[u32],
 ) -> Result<u32, IndexError> {
@@ -117,7 +340,7 @@ pub(crate) fn static_flat_index(
     if dims.is_empty() {
         return match indices.first() {
             None => Ok(0),
-            Some(&n) => match nodes.get(n as usize) {
+            Some(&n) => match nodes.node_at(n as usize) {
                 Some(ExprNode::IntLiteral { value, .. })
                     if *value >= 0 && *value <= MAX_STATIC_INDEX as i64 =>
                 {
@@ -133,7 +356,7 @@ pub(crate) fn static_flat_index(
         };
     }
     let flat = match flatten_row_major(dims, |d| match indices.get(d) {
-        Some(&n) => match nodes.get(n as usize) {
+        Some(&n) => match nodes.node_at(n as usize) {
             Some(ExprNode::IntLiteral { value, .. }) if *value >= 0 => Ok(Some(*value as u64)),
             Some(ExprNode::IntLiteral { .. }) => Err(IndexError::Invalid(format!(
                 "negative variable index at dimension {d}"
@@ -211,6 +434,16 @@ mod pending_layout_tests {
 pub(crate) enum Arena {
     Expr,
     Stmt,
+}
+
+impl<'a> crate::LowerCode<'a> {
+    #[inline]
+    pub(crate) fn expr_nodes(&self, arena: Arena) -> ExprLookup<'a> {
+        match arena {
+            Arena::Expr => self.epool,
+            Arena::Stmt => self.sarena,
+        }
+    }
 }
 
 /// 表达式结果类型（线值 0=INT、1=STR、2=FLOAT；`ErbcFormat.kt:355-362`）。

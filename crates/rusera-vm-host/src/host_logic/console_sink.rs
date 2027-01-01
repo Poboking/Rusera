@@ -39,7 +39,7 @@ pub struct ConsoleStyleState {
 }
 
 /// headless 行缓冲控制台（挂 `HostConsole`，VM 单线程，无静态全局）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct LineBufferConsole {
     width: i32,
     max_lines: usize,
@@ -65,7 +65,36 @@ pub struct LineBufferConsole {
     /// 自上一次被桥接消费起，是否发生过整行尾部删除 / 整屏清空（CLEARLINE/CLEARTEXT）。
     /// 桥据此决定要不要把显示侧行表对齐到 sink；纯文本无删除帧不做行表镜像。
     clear_event: bool,
+    /// 显示可见状态（行表 / published / pending / options / style / 世代 / 宽度 / 帧门）的
+    /// 单调修订号：每次可见变更 +1（wrapping）。FFI 显示缓存以修订号代替整表深克隆比较，
+    /// 命中只需 O(1) 比较。不参与等价判定（`PartialEq` 忽略）。
+    revision: u64,
 }
+
+impl PartialEq for LineBufferConsole {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.max_lines == other.max_lines
+            && self.print_c_width == other.print_c_width
+            && self.lines == other.lines
+            && self.published == other.published
+            && self.pending == other.pending
+            && self.serial == other.serial
+            && self.generation == other.generation
+            && self.options == other.options
+            && self.wait == other.wait
+            && self.style == other.style
+            && self.deleted_lines == other.deleted_lines
+            && self.frame_dirty == other.frame_dirty
+            && self.frame_gate == other.frame_gate
+            && self.button_gen == other.button_gen
+            && self.echo_ledger == other.echo_ledger
+            && self.last_line_temporary == other.last_line_temporary
+            && self.clear_event == other.clear_event
+    }
+}
+
+impl Eq for LineBufferConsole {}
 
 impl LineBufferConsole {
     pub fn new(width: i32, max_lines: usize) -> Self {
@@ -81,6 +110,16 @@ impl LineBufferConsole {
         self.width
     }
 
+    /// 可见显示状态修订号（任何影响 SESSION_DISPLAY 输出的 sink 变更都会推进）。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    fn touch_rev(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// 当前可点按钮世代（`lastButtonGeneration`）：无按钮页面上也已前移，
     /// 用来判定屏幕上保留的旧按钮是否还属于本页。
     pub fn current_button_generation(&self) -> i64 {
@@ -91,6 +130,9 @@ impl LineBufferConsole {
     pub fn resize(&mut self, new_width: i32) -> bool {
         let changed = self.width != new_width;
         self.width = new_width;
+        if changed {
+            self.touch_rev();
+        }
         changed
     }
 
@@ -100,7 +142,11 @@ impl LineBufferConsole {
 
     pub fn set_max_lines(&mut self, max: usize) {
         self.max_lines = max;
+        let before = self.lines.len();
         self.trim();
+        if self.lines.len() != before {
+            self.touch_rev();
+        }
     }
 
     pub fn print_c_width(&self) -> i32 {
@@ -109,6 +155,7 @@ impl LineBufferConsole {
 
     pub fn set_print_c_width(&mut self, width: i32) {
         self.print_c_width = width;
+        self.touch_rev();
     }
 
     pub fn line_count(&self) -> usize {
@@ -150,7 +197,11 @@ impl LineBufferConsole {
 
     /// `PopDisplayingLines` 的 headless 侧：取走尚未落行的 pending 行（不提交到 lines）。
     pub fn take_pending_line(&mut self) -> Option<ConsoleDisplayLine> {
-        self.pending.take()
+        let taken = self.pending.take();
+        if taken.is_some() {
+            self.touch_rev();
+        }
+        taken
     }
 
     /// `pending` 是否为空（`printBuffer.IsEmpty`）。
@@ -177,6 +228,7 @@ impl LineBufferConsole {
         }
         self.published = self.lines.clone();
         self.frame_dirty = false;
+        self.touch_rev();
     }
 
     pub fn frame_dirty(&self) -> bool {
@@ -230,15 +282,18 @@ impl LineBufferConsole {
         self.generation = request.generation;
         self.options = request.options.clone();
         self.wait = Some(request);
+        self.touch_rev();
     }
 
     pub fn clear_wait(&mut self) {
         self.wait = None;
+        self.touch_rev();
     }
 
     /// `markGenerationUpdated()`（:1137）。
     pub fn mark_generation_updated(&mut self) {
         self.generation += 1;
+        self.touch_rev();
     }
 
     pub fn generation(&self) -> i64 {
@@ -253,43 +308,53 @@ impl LineBufferConsole {
 
     pub fn set_fore(&mut self, rgb: Option<i32>) {
         self.style.fore = rgb;
+        self.touch_rev();
     }
 
     pub fn set_back(&mut self, rgb: Option<i32>) {
         self.style.back = rgb;
+        self.touch_rev();
     }
 
     pub fn set_bold(&mut self, on: bool) {
         self.style.bold = on;
+        self.touch_rev();
     }
 
     pub fn set_italic(&mut self, on: bool) {
         self.style.italic = on;
+        self.touch_rev();
     }
 
     pub fn set_underline(&mut self, on: bool) {
         self.style.underline = on;
+        self.touch_rev();
     }
 
     pub fn set_strike(&mut self, on: bool) {
         self.style.strike = on;
+        self.touch_rev();
     }
 
     pub fn set_font_name(&mut self, name: impl Into<String>) {
         self.style.font_name = name.into();
+        self.touch_rev();
     }
 
     pub fn set_alignment(&mut self, align: LineAlign) {
         self.style.alignment = align;
+        self.touch_rev();
     }
 
     pub fn set_redraw(&mut self, redraw: i64) {
         self.style.redraw = redraw;
+        self.touch_rev();
     }
 
     /// `resetStyle`：清显式色/字体样式，对齐回左（RESETCOLOR/RESETBGCOLOR/FONTSTYLE 等）。
     pub fn reset_style(&mut self) {
         self.style = ConsoleStyleState::default();
+        self.touch_rev();
     }
 
     // ── W28-L2：C3 帧门/按钮世代 + REUSELASTLINE/ECHO 接线（w26_l4 纯核的真实消费点） ──
@@ -299,12 +364,14 @@ impl LineBufferConsole {
     }
 
     pub fn frame_gate_mut(&mut self) -> &mut FrameGate {
+        self.touch_rev();
         &mut self.frame_gate
     }
 
     /// `holdFrame()`：关闸（一屏一帧关闭时 no-op）。
     pub fn hold_frame(&mut self) {
         self.frame_gate.hold_frame();
+        self.touch_rev();
     }
 
     /// 输入/限时等待边界的整帧发布（C# `Await` 的 `RefreshStrings(force_Paint: true)`，
@@ -313,6 +380,7 @@ impl LineBufferConsole {
     pub fn publish_frame_now(&mut self) {
         let _ = self.frame_gate.publish_frame();
         self.publish_frame();
+        self.touch_rev();
     }
 
     /// `REDRAW` 语句的帧门动作（与纯样式字段 `set_redraw` 分离：`sync_host_style` 在
@@ -333,6 +401,7 @@ impl LineBufferConsole {
         if flush.frame_published {
             self.publish_frame();
         }
+        self.touch_rev();
         flush
     }
 
@@ -342,6 +411,7 @@ impl LineBufferConsole {
         if flush.frame_published {
             self.publish_frame();
         }
+        self.touch_rev();
         flush
     }
 
@@ -350,6 +420,7 @@ impl LineBufferConsole {
     }
 
     pub fn button_generation_mut(&mut self) -> &mut ButtonGeneration {
+        self.touch_rev();
         &mut self.button_gen
     }
 
@@ -359,12 +430,14 @@ impl LineBufferConsole {
         if self.button_gen.options_dirty() {
             self.frame_gate.mark_options_dirty();
         }
+        self.touch_rev();
     }
 
     /// `stampButtonGeneration()`：按钮构造时盖当前世代并置选项脏。
     pub fn stamp_button_generation(&mut self) -> i64 {
         let generation = self.button_gen.stamp_button_generation();
         self.frame_gate.mark_options_dirty();
+        self.touch_rev();
         generation
     }
 
@@ -379,6 +452,7 @@ impl LineBufferConsole {
 
     /// W28-L6：desktop 帧边界增量消费 ECHO 账本（`consume` 摘账）。
     pub fn echo_ledger_mut(&mut self) -> &mut SuppressedEchoLedger {
+        self.touch_rev();
         &mut self.echo_ledger
     }
 
@@ -401,6 +475,7 @@ impl LineBufferConsole {
         // hold_frame 后发布帧不会携带 REUSELASTLINE 临时行。
         if !matches!(action, TemporaryLineAction::NoOp) {
             self.frame_gate.note_write();
+            self.touch_rev();
         }
         match action {
             TemporaryLineAction::NoOp => {}
@@ -462,6 +537,7 @@ impl LineBufferConsole {
     /// 追加文本到当前 pending 行（不换行；对应 `bufferPrint` lineEnd=false）。
     pub fn print(&mut self, text: &str) {
         self.frame_gate.note_write();
+        self.touch_rev();
         let seg = self.current_segment(text.to_string(), SegmentKind::Text);
         self.pending
             .get_or_insert_with(|| ConsoleDisplayLine {
@@ -475,8 +551,15 @@ impl LineBufferConsole {
     /// 追加一段原始 HTML 到当前 pending 行（HTML_PRINT 直行交给渲染层展平：
     /// 保留 `<shape space>`/`<div xpos>`/`<p align>`/`<img>` 等布局信息）。
     pub fn print_html(&mut self, raw: &str, align: LineAlign) {
+        self.print_html_owned(raw.to_string(), align);
+    }
+
+    /// 与 [`Self::print_html`] 同语义但直接接管已编码的原始 HTML 行字符串，
+    /// 省去存段时的整行二次复制（HTML_PRINT 逐行热路径）。
+    pub fn print_html_owned(&mut self, raw: String, align: LineAlign) {
         self.frame_gate.note_write();
-        let seg = self.current_segment(raw.to_string(), SegmentKind::Html);
+        self.touch_rev();
+        let seg = self.current_segment(raw, SegmentKind::Html);
         let line = self.pending.get_or_insert_with(|| ConsoleDisplayLine {
             alignment: align,
             ..ConsoleDisplayLine::default()
@@ -494,6 +577,7 @@ impl LineBufferConsole {
     /// 打印单行纯文本（`printPlainwithSingleLine` 的 headless 形态：独立成行、不折）。
     pub fn print_plain_line(&mut self, text: &str) {
         self.frame_gate.note_write();
+        self.touch_rev();
         let seg = self.current_segment(text.to_string(), SegmentKind::Plain);
         let mut line = ConsoleDisplayLine {
             is_line_end: true,
@@ -508,6 +592,7 @@ impl LineBufferConsole {
     /// 打印一个按钮段（`bufferButton`，:4401）：段 + 行内半开区间按钮。
     pub fn print_button(&mut self, label: &str, value: ButtonValue) {
         self.frame_gate.note_write();
+        self.touch_rev();
         let generation = self.stamp_button_generation();
         let seg = self.current_segment(label.to_string(), SegmentKind::Button);
         let line = self
@@ -547,6 +632,7 @@ impl LineBufferConsole {
     /// 前行偏移平移归渲染层（`mergeRows` 已有平移语义，此处不重复折算）。
     pub fn push_html_option(&mut self, opt: &HtmlOption) {
         self.frame_gate.note_write();
+        self.touch_rev();
         let generation = self.stamp_button_generation();
         let line = self
             .pending
@@ -571,6 +657,7 @@ impl LineBufferConsole {
             return;
         }
         self.frame_gate.note_write();
+        self.touch_rev();
         let line = self
             .pending
             .get_or_insert_with(|| ConsoleDisplayLine::default());
@@ -580,6 +667,7 @@ impl LineBufferConsole {
     /// 结束当前 pending 行为一条显示行（`newLine`/flush）。pending 为空的裸 Newline 不落空行。
     pub fn new_line(&mut self) {
         self.frame_gate.note_write();
+        self.touch_rev();
         if let Some(mut line) = self.pending.take() {
             line.is_line_end = true;
             let has_direct_html = line
@@ -596,6 +684,7 @@ impl LineBufferConsole {
     /// 清空显示行与 pending（`clearText`；世代/序号单调保留）。
     pub fn clear_text(&mut self) {
         self.frame_gate.note_write();
+        self.touch_rev();
         self.lines.clear();
         self.published.clear();
         self.pending = None;
@@ -617,6 +706,7 @@ impl LineBufferConsole {
     /// 返回 `None` 表示整次删除都花在虚拟账上，不得再进真行表（避免 CLEARLINE 0 怪癖）。
     pub fn remove_last_lines(&mut self, count: usize) {
         self.frame_gate.note_write();
+        self.touch_rev();
         let Some(effective) = self.echo_ledger.consume(count as i32) else {
             return;
         };
@@ -770,6 +860,7 @@ impl LineBufferConsole {
     }
 
     fn push_line(&mut self, mut line: ConsoleDisplayLine) {
+        self.touch_rev();
         self.split_auto_buttons(&mut line);
         self.serial += 1;
         line.serial = self.serial;
