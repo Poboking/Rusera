@@ -27,7 +27,8 @@ use crate::dispatch::DispatchTable;
 use crate::error::CallError;
 use crate::source::{
     ExprIdx, FlatImage, FlatStmtSource, FnId, FormIdx, ParamTarget, Site, StmtIdx, VarRef, NO_DST,
-    OP_ASSIGN, OP_COUNT, OP_GAP, OP_JUMP, OP_JUMP_IF_FALSE, OP_NOP,
+    NO_EXPR, OP_ASSIGN, OP_CALL_TYPED, OP_COUNT, OP_GAP, OP_JUMP, OP_JUMP_IF_FALSE, OP_NOP,
+    OP_RETURN, OP_VARSET,
 };
 use crate::wait::{truncate_utf16, WaitSpec};
 
@@ -597,10 +598,10 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
 /// 解释循环内联热派发：命中 4 个最高频 op 时就地完成，返回 `Ok(true)` 表示已处理并提交 pc；
 /// `Ok(false)` 交给通用 `dispatch_step`（保证 CALL/RETURN/HTML/异常面完全一致）。
 macro_rules! hot_step {
-    ($exec:ident, $pc:ident) => {{
+    ($exec:ident, $pc:ident, $op:ident) => {{
         (|| -> Result<bool, ErbError> {
         let pc = $pc;
-        let op = $exec.image.op(pc);
+        let op = $op;
         match op {
             OP_ASSIGN => {
                 if let Some((dst, expr)) = $exec.image().assign_site(pc) {
@@ -2671,14 +2672,14 @@ impl<S: FlatStmtSource> KernelExec<S> {
     /// 单一取指/校验/派发/基础动作提交入口：`run_ext` 与表达式内调用子循环共用。
     /// 提交 Next/Jump/Call/CallTyped 的 pc 与压帧副作用，以及 continue-on-gap 的跳过；
     /// 返回剩余控制转移（穷尽 `Action` 枚举，新增变体不会在子循环被静默忽略）。
-    fn dispatch_step(&mut self, pc: StmtIdx) -> Result<StepEffect, ErbError> {
+    /// `op` 由调用方在顶层取指一次后传入，避免同一语句在顶层预判与分派阶段重复取指。
+    fn dispatch_step(&mut self, pc: StmtIdx, op: u8) -> Result<StepEffect, ErbError> {
         if self.profile.is_none() {
-            return self.dispatch_step_inner(pc);
+            return self.dispatch_step_inner(pc, op);
         }
         let t0 = std::time::Instant::now();
-        let op = self.image.op(pc);
         let fn_id = self.frames.last().map(|f| f.fn_id as usize).unwrap_or(usize::MAX);
-        let res = self.dispatch_step_inner(pc);
+        let res = self.dispatch_step_inner(pc, op);
         let ns = t0.elapsed().as_nanos() as u64;
         if let Some(p) = self.profile.as_mut() {
             let oi = op as usize;
@@ -2694,8 +2695,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         res
     }
 
-    fn dispatch_step_inner(&mut self, pc: StmtIdx) -> Result<StepEffect, ErbError> {
-        let op = self.image.op(pc);
+    fn dispatch_step_inner(&mut self, pc: StmtIdx, op: u8) -> Result<StepEffect, ErbError> {
         // 动画地图热循环实测 99% 语句集中在这 4 个 op；就地快速分派，绕过函数指针表与
         // `Action` 大枚举往返（站点不匹配/异常仍回落统一处理路径以保持错误面一致）。
         match op {
@@ -2923,7 +2923,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if pc >= self.image().stmt_count() {
                 return Err(self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range"));
             }
-            match hot_step!(self, pc) {
+            let op = self.image.op(pc);
+            match hot_step!(self, pc, op) {
                 Ok(true) => {
                     self.counters.statements += 1;
                     continue;
@@ -2939,7 +2940,111 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if let Some(f) = self.frames.last_mut() {
                 f.pc = pc;
             }
-            match self.dispatch_step(pc) {
+            if op == OP_CALL_TYPED {
+                if let Some((callee, spec_start, spec_len, dst, ret_str)) =
+                    self.image().call_typed_site(pc)
+                {
+                    let tail = dst == crate::source::TAIL_CALL_DST;
+                    let dst = if tail { crate::source::NO_DST } else { dst };
+                    let mut bindings = std::mem::take(&mut self.call_bindings_scratch);
+                    if let Err(e) = crate::dispatch::eval_call_arg_bindings_into(
+                        self,
+                        spec_start,
+                        spec_len,
+                        Some(callee),
+                        &mut bindings,
+                    ) {
+                        bindings.clear();
+                        self.call_bindings_scratch = bindings;
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc;
+                        }
+                        return Err(e);
+                    }
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pc = pc + 1;
+                    }
+                    let res = self.push_callee_typed(callee, &bindings, dst, ret_str, tail);
+                    bindings.clear();
+                    self.call_bindings_scratch = bindings;
+                    if let Err(e) = res {
+                        let err = match e {
+                            CallError::Erb(inner) => inner,
+                            other => self.exec_error(
+                                ExecErrorKind::Internal,
+                                &format!("call failed: {other}"),
+                            ),
+                        };
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc;
+                        }
+                        return Err(err);
+                    }
+                    self.counters.statements += 1;
+                    pc = match self.frames.last() {
+                        Some(f) => f.pc,
+                        None => {
+                            return Err(self.exec_error(
+                                ExecErrorKind::Internal,
+                                "expression call lost frame",
+                            ))
+                        }
+                    };
+                    continue;
+                }
+            }
+            if op == OP_RETURN {
+                if let Site::Return { expr } = self.image().site(pc) {
+                    let value = if expr == NO_EXPR {
+                        None
+                    } else {
+                        match self.eval_value(expr) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                if let Some(f) = self.frames.last_mut() {
+                                    f.pc = pc;
+                                }
+                                return Err(e);
+                            }
+                        }
+                    };
+                    self.counters.statements += 1;
+                    let remaining = self.frames.len().saturating_sub(1);
+                    if remaining > base {
+                        if let Err(e) = self.do_return(value) {
+                            return match e {
+                                CallError::Erb(inner) => Err(inner),
+                                other => Err(self.exec_error(
+                                    ExecErrorKind::Internal,
+                                    &format!("return failed: {other}"),
+                                )),
+                            };
+                        }
+                        pc = match self.frames.last() {
+                            Some(f) => f.pc,
+                            None => {
+                                return Err(self.exec_error(
+                                    ExecErrorKind::Internal,
+                                    "expression call lost frame",
+                                ))
+                            }
+                        };
+                        continue;
+                    }
+                    let v = match self.do_return_capture(value, want_str) {
+                        Ok(v) => v,
+                        Err(CallError::Erb(inner)) => return Err(inner),
+                        Err(other) => {
+                            return Err(self.exec_error(
+                                ExecErrorKind::Internal,
+                                &format!("return failed: {other}"),
+                            ))
+                        }
+                    };
+                    return Ok(v);
+                }
+            }
+            match self.dispatch_step(pc, op) {
                 Ok(StepEffect::Continue) => {
                     self.counters.statements += 1;
                     pc = match self.frames.last() {
@@ -3134,6 +3239,58 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     pc += 1;
                     continue;
                 }
+                OP_VARSET => {
+                    if let Site::VarSet { rec } = self.image().site(pc) {
+                        if let Err(e) = self.exec_varset(rec) {
+                            hot_error_exit!(e);
+                        }
+                        stmts += 1;
+                        budget -= 1;
+                        pc += 1;
+                        continue;
+                    }
+                }
+                OP_RETURN => {
+                    if let Site::Return { expr } = self.image().site(pc) {
+                        let value = if expr == NO_EXPR {
+                            None
+                        } else {
+                            match self.eval_value(expr) {
+                                Ok(v) => Some(v),
+                                Err(e) => hot_error_exit!(e),
+                            }
+                        };
+                        stmts += 1;
+                        budget -= 1;
+                        match self.do_return(value) {
+                            Ok(Some(kind)) => {
+                                flush_stmts!();
+                                return Ok(ExtendedYield::Yield(StepOutcome {
+                                    kind,
+                                    executed: budget_start - budget,
+                                    console_seq: self.next_seq,
+                                }));
+                            }
+                            Ok(None) => {
+                                pc = match self.frames.last() {
+                                    Some(f) => f.pc,
+                                    None => {
+                                        let e = self.exec_error(
+                                            ExecErrorKind::Internal,
+                                            "running without frame",
+                                        );
+                                        hot_error_exit!(e);
+                                    }
+                                };
+                                continue;
+                            }
+                            Err(e) => {
+                                flush_stmts!();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
                 OP_CALL_TYPED => {
                     if let Some((callee, spec_start, spec_len, dst, ret_str)) =
                         self.image().call_typed_site(pc)
@@ -3186,7 +3343,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if let Some(f) = self.frames.last_mut() {
                 f.pc = pc;
             }
-            match self.dispatch_step(pc) {
+            match self.dispatch_step(pc, op) {
                 Ok(effect) => match effect {
                     StepEffect::Continue => {
                         stmts += 1;

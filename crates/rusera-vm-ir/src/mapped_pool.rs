@@ -135,10 +135,12 @@ impl MappedStmtPool {
                 img.stmt_local_strings_end
             )));
         }
+        let mut tm = crate::timing::Timing::from_env("mapped");
         let mut str_offsets = Vec::with_capacity(str_count + 1);
         for i in 0..=str_count {
             str_offsets.push(read_u32(offsets_start + i * 4));
         }
+        tm.lap("str_offsets_copy");
         let mut prev = 0u32;
         for (i, &o) in str_offsets.iter().enumerate() {
             if (i > 0 && o < prev) || (o as usize) > data_len || (i == str_count && o as usize != data_len) {
@@ -184,6 +186,7 @@ impl MappedStmtPool {
             })?;
         }
 
+        tm.lap("utf8_validate");
         let idx_offsets = img.stmt_idx.offsets();
         if idx_offsets.len() != img.stmt_count as usize {
             return Err(LoadError::StmtIdx(format!(
@@ -200,8 +203,10 @@ impl MappedStmtPool {
         if records_off < str_data_end.saturating_sub(sec_off) || section_end > raw.len() {
             return Err(LoadError::Format("段 3 节点区范围越过只读快照".to_string()));
         }
-        let table = program::build_stmt_node_table(&raw[sec_off..section_end])
+        let table = program::build_stmt_node_table_prevalidated(&raw[sec_off..section_end])
             .map_err(LoadError::Format)?;
+        tm.lap("node_table");
+        tm.report();
         let node_abs_off = sec_off + table.node_off_in_section;
         let node_count = table.node_offsets.len().saturating_sub(1) as u32;
 
@@ -262,6 +267,7 @@ impl MappedStmtPool {
     }
 
     /// 按段 3 节点下标从只读快照按需解一条 `ExprNode`（不常驻全局节点数组）。
+    #[allow(unsafe_code)]
     pub fn decode_node(&self, idx: u32) -> Result<crate::program::ExprNode, String> {
         if idx >= self.node_count {
             return Err(format!("段 3 表达式节点 {idx} 越界（共 {} 个）", self.node_count));
@@ -279,10 +285,14 @@ impl MappedStmtPool {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     pub fn get_str(&self, id: usize) -> Option<&str> {
         let a = *self.str_offsets.get(id)? as usize;
         let b = *self.str_offsets.get(id + 1)? as usize;
-        std::str::from_utf8(&self.bytes[self.str_data_off + a..self.str_data_off + b]).ok()
+        let bytes = self.bytes.get(self.str_data_off + a..self.str_data_off + b)?;
+        // SAFETY: `from_program_image` 已并行对整张段 3 串表逐项 `from_utf8` 校验，
+        // 偏移表单调且不越过数据区；构造后只读不变。运行时热点 get_str 无需重复校验。
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
 
     #[inline]
@@ -510,6 +520,7 @@ impl MappedExprPool {
         )
     }
 
+    #[allow(unsafe_code)]
     pub fn decode_node(&self, idx: u32) -> Result<crate::program::ExprNode, String> {
         if idx >= self.node_count {
             return Err(format!("段 2 表达式节点 {idx} 越界（共 {} 个）", self.node_count));
@@ -523,9 +534,9 @@ impl MappedExprPool {
         program::decode_expr_node_slice(slice, self.strings_len, |i| {
             let sa = *self.str_offsets.get(i)? as usize;
             let sb = *self.str_offsets.get(i + 1)? as usize;
-            std::str::from_utf8(&self.bytes[self.str_data_abs_off + sa..self.str_data_abs_off + sb])
-                .ok()
-                .map(str::to_string)
+            let bytes = self.bytes.get(self.str_data_abs_off + sa..self.str_data_abs_off + sb)?;
+            // SAFETY: 段 2 串表已在 build_expr_node_table 中逐项 from_utf8 校验，构造后只读。
+            Some(unsafe { std::str::from_utf8_unchecked(bytes) }.to_string())
         })
         .map_err(|e| format!("段 2 表达式节点 {idx}：{e}"))
     }

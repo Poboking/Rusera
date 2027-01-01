@@ -16,6 +16,30 @@
 //!   → `ErbError::Internal`。全程不 panic。
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// 解析热路径用 FNV-1a 64 位替代 SipHash：系统变量名是短 ASCII 标识符，
+/// 且 204 项小表无需抗碰撞强度。
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FastNameMap<V> = HashMap<String, V, BuildHasherDefault<FnvHasher>>;
 
 use rusera_vm_store::{
     named_system_defs, ErbReal, ErbStr, PseudoKind, Storage, StoreFault, StoreTransactionError,
@@ -69,8 +93,8 @@ impl PseudoVarId {
 /// 系统变量仓储桥（A2）：`VariableStore::new_system` + 名字索引 + 伪变量索引。
 pub struct SysVars {
     store: VariableStore,
-    by_name: HashMap<String, u32>,
-    pseudo_by_name: HashMap<String, u32>,
+    by_name: FastNameMap<u32>,
+    pseudo_by_name: FastNameMap<u32>,
     /// 伪变量定义表（下标即 `pseudo_by_name` 的值；`PseudoVarId::name` 为 `Rc<str>`，
     /// 克隆只增引用计数不分配）。
     pseudo_list: Vec<PseudoVarId>,
@@ -89,11 +113,12 @@ impl SysVars {
     /// 尺寸建 [`VariableStore::new_system_with_sizes`]，再交 [`KernelExec::set_system_store`]）。
     /// `by_name` 从 `store.defs()` 重建；`pseudo_by_name` 与尺寸无关（`named_system_defs` 的 Pseudo 行）。
     pub fn from_store(store: VariableStore) -> Self {
-        let mut by_name = HashMap::with_capacity(store.def_count());
+        let mut by_name: FastNameMap<u32> =
+            HashMap::with_capacity_and_hasher(store.def_count(), Default::default());
         for (id, def) in store.defs().iter().enumerate() {
             by_name.insert(crate::source::upper_ident(&def.name), id as u32);
         }
-        let mut pseudo_by_name = HashMap::new();
+        let mut pseudo_by_name: FastNameMap<u32> = FastNameMap::default();
         let mut pseudo_list: Vec<PseudoVarId> = Vec::new();
         for nd in named_system_defs() {
             if nd.storage == Storage::Pseudo {

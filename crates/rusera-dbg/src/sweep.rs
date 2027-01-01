@@ -304,6 +304,79 @@ struct RunResult {
     elapsed_ms: i64,
 }
 
+/// sweep 覆盖率去重器：`seen_gen` 按「函数代」复用，避免每个 marker 事件都进 `BTreeSet`
+/// 分配/比较；全局覆盖也改成按语句 pc 的 bitset，summary 只需 popcount。
+struct CoverageTracker {
+    seen_gen: Vec<u32>,
+    generation: u32,
+    touched: Vec<u32>,
+    global_bits: Vec<u64>,
+}
+
+impl CoverageTracker {
+    fn new(total_stmts: u32) -> Self {
+        let n = total_stmts as usize;
+        CoverageTracker {
+            seen_gen: vec![0u32; n],
+            generation: 0,
+            touched: Vec::new(),
+            global_bits: vec![0u64; (n + 63) / 64],
+        }
+    }
+
+    fn begin_function(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.seen_gen.fill(0);
+            self.generation = 1;
+        }
+        self.touched.clear();
+    }
+
+    #[inline]
+    fn touch(&mut self, pc: u32) {
+        let Some(slot) = self.seen_gen.get_mut(pc as usize) else {
+            return;
+        };
+        if *slot != self.generation {
+            *slot = self.generation;
+            self.touched.push(pc);
+        }
+    }
+
+    #[inline]
+    fn mark_global(&mut self, pc: u32) {
+        let idx = pc as usize;
+        if let Some(word) = self.global_bits.get_mut(idx / 64) {
+            *word |= 1u64 << (idx % 64);
+        }
+    }
+
+    fn global_count(&self) -> usize {
+        self.global_bits
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum()
+    }
+
+    fn count_current_in_range(&self, lo: u32, hi: u32) -> i32 {
+        let mut n = 0i32;
+        for &pc in &self.touched {
+            if pc >= lo && pc < hi {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn merge_current_to_global(&mut self) {
+        for i in 0..self.touched.len() {
+            let pc = self.touched[i];
+            self.mark_global(pc);
+        }
+    }
+}
+
 fn classify_err(e: &CallError) -> (&'static str, &'static str, i32, String) {
     // (status, cls, line, msg)
     match e {
@@ -342,7 +415,7 @@ fn str_value(s: &str) -> Value {
     Value::Str(rusera_vm_types::ErbStr::from_str(s))
 }
 
-// 单函数清扫并返回覆盖到的 marker pc 集合；所有函数共享 Program 的只读映像。
+// 单函数清扫并写入覆盖 tracker；所有函数共享 Program 的只读映像与复用缓冲。
 fn run_one_with_coverage(
     prog: &Program,
     key: &str,
@@ -350,7 +423,10 @@ fn run_one_with_coverage(
     arg_str: u32,
     steps_cap: u64,
     wall_ms: u64,
-) -> (RunResult, BTreeSet<u32>) {
+    coverage: &mut CoverageTracker,
+    op_scratch: &mut Vec<crate::trace::OpEvent>,
+) -> RunResult {
+    coverage.begin_function();
     let tracing = TracingImage::new(SharedImage(prog.image.clone()));
     let mut kernel = KernelExec::new(tracing, ExecConfig::default());
     let mut args: Vec<Value> = Vec::new();
@@ -369,8 +445,6 @@ fn run_one_with_coverage(
     let mut pc: i32 = -1;
     let mut msg = String::new();
     let mut last_pc: Option<u32> = None;
-    let mut touched: BTreeSet<u32> = BTreeSet::new();
-    let mut op_scratch: Vec<crate::trace::OpEvent> = Vec::new();
 
     if let Err(e) = kernel.begin_call(key, &args, 0) {
         let (s, c, l, m) = classify_err(&e);
@@ -405,10 +479,10 @@ fn run_one_with_coverage(
                     break;
                 }
             };
-            kernel.image().take_ops_into(&mut op_scratch);
-            for ev in &op_scratch {
+            kernel.image().take_ops_into(op_scratch);
+            for ev in op_scratch.iter() {
                 if is_marker(ev.op) {
-                    touched.insert(ev.pc);
+                    coverage.touch(ev.pc);
                 }
                 last_pc = Some(ev.pc);
             }
@@ -446,10 +520,10 @@ fn run_one_with_coverage(
             }
         }
     }
-    let ops = kernel.image().take_ops();
-    for ev in &ops {
+    kernel.image().take_ops_into(op_scratch);
+    for ev in op_scratch.iter() {
         if is_marker(ev.op) {
-            touched.insert(ev.pc);
+            coverage.touch(ev.pc);
         }
         last_pc = Some(ev.pc);
     }
@@ -457,18 +531,15 @@ fn run_one_with_coverage(
         pc = last_pc.map(|p| p as i32).unwrap_or(-1);
     }
     let elapsed_ms = start.elapsed().as_millis() as i64;
-    (
-        RunResult {
-            status,
-            cls,
-            line,
-            pc,
-            msg,
-            steps: steps_done as i64,
-            elapsed_ms,
-        },
-        touched,
-    )
+    RunResult {
+        status,
+        cls,
+        line,
+        pc,
+        msg,
+        steps: steps_done as i64,
+        elapsed_ms,
+    }
 }
 
 /// 执行全量清扫。
@@ -563,8 +634,9 @@ pub fn run_sweep_with_progress(
     let t0 = Instant::now();
     let mut pass = 0usize;
     let mut records: Vec<SweptRecord> = Vec::with_capacity(selected.len());
-    let mut global_touched: BTreeSet<u32> = BTreeSet::new();
     let total_stmts = prog.stmt_total();
+    let mut coverage = CoverageTracker::new(total_stmts);
+    let mut op_scratch: Vec<crate::trace::OpEvent> = Vec::new();
 
     for (i, m) in selected.iter().enumerate() {
         // 仅追加日志：RUNNING 占位后直接追加终态行，同 key 由读取端取最后一条；
@@ -586,21 +658,18 @@ pub fn run_sweep_with_progress(
             0
         };
         let steps_here = if opts.steps == 0 { 1 } else { opts.steps };
-        let (res, touched) = run_one_with_coverage(
+        let res = run_one_with_coverage(
             prog,
             &m.key,
             m.arg_int,
             m.arg_str,
             steps_here,
             opts.wall_ms,
+            &mut coverage,
+            &mut op_scratch,
         );
         let covered: i32 = if m.fid >= 0 && lo < hi {
-            let mut n = 0i32;
-            for pc in &touched {
-                if *pc >= lo && *pc < hi {
-                    n += 1;
-                }
-            }
+            let n = coverage.count_current_in_range(lo, hi);
             if stmts_count == 0 { 0 } else { n }
         } else {
             -1
@@ -610,9 +679,7 @@ pub fn run_sweep_with_progress(
         } else {
             -1
         };
-        for pc in &touched {
-            global_touched.insert(*pc);
-        }
+        coverage.merge_current_to_global();
         let rec = SweptRecord {
             fn_name: m.name.clone(),
             key: m.key.clone(),
@@ -652,7 +719,7 @@ pub fn run_sweep_with_progress(
         resumed_skipped,
         resumed_keys.len(),
         total_stmts,
-        global_touched.len(),
+        coverage.global_count(),
     );
     let summary_path = out_path.join("summary.md");
     std::fs::write(&summary_path, summary.as_bytes())

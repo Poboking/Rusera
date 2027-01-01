@@ -1922,11 +1922,27 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 // 缺函数时用第 2 参默认值；没有默认值则报未定义。
                 if name.eq_ignore_ascii_case("GETMETH") || name.eq_ignore_ascii_case("GETMETHS") {
                     let want_str = name.eq_ignore_ascii_case("GETMETHS");
-                    let fname = match self.eval_arg_at(call_idx, 0, depth)? {
-                        Some(Value::Str(s)) => String::from_utf16_lossy(s.units()),
+                    let fname_val = match self.eval_arg_at(call_idx, 0, depth)? {
+                        Some(Value::Str(s)) => s,
                         _ => return Err(self.code_error("函数参数类型错误：需要字符串")),
                     };
-                    if let Some(fid) = self.image().resolve_function(&fname) {
+                    let mut fname_buf = [0u8; 128];
+                    let fname_units = fname_val.units();
+                    let fname: std::borrow::Cow<'_, str> =
+                        if fname_units.len() <= fname_buf.len()
+                            && fname_units.iter().all(|&u| u < 128)
+                        {
+                            for (i, &u) in fname_units.iter().enumerate() {
+                                fname_buf[i] = u as u8;
+                            }
+                            std::borrow::Cow::Borrowed(
+                                std::str::from_utf8(&fname_buf[..fname_units.len()])
+                                    .expect("ASCII units"),
+                            )
+                        } else {
+                            std::borrow::Cow::Owned(String::from_utf16_lossy(fname_units))
+                        };
+                    if let Some(fid) = self.image().resolve_function(fname.as_ref()) {
                         let mut args = Vec::new();
                         for i in 2..call.arg_len {
                             let e = self.image().call_arg(call.arg_start + i);
@@ -1960,15 +1976,31 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 // CHKFONT(name)：宿主已注入只读查询端口时由其实际可用字体表判定；
                 // 端口缺省时保留历史仓内兼容字体表，供无宿主合成镜像/headless 回归。
                 if name.eq_ignore_ascii_case("CHKFONT") {
-                    let fname = match self.eval_arg_at(call_idx, 0, depth)? {
-                        Some(Value::Str(s)) => String::from_utf16_lossy(s.units()),
+                    let fname_val = match self.eval_arg_at(call_idx, 0, depth)? {
+                        Some(Value::Str(s)) => s,
                         _ => return Err(self.code_error("函数参数类型错误：需要字符串")),
                     };
+                    let mut fname_buf = [0u8; 128];
+                    let fname_units = fname_val.units();
+                    let fname: std::borrow::Cow<'_, str> =
+                        if fname_units.len() <= fname_buf.len()
+                            && fname_units.iter().all(|&u| u < 128)
+                        {
+                            for (i, &u) in fname_units.iter().enumerate() {
+                                fname_buf[i] = u as u8;
+                            }
+                            std::borrow::Cow::Borrowed(
+                                std::str::from_utf8(&fname_buf[..fname_units.len()])
+                                    .expect("ASCII units"),
+                            )
+                        } else {
+                            std::borrow::Cow::Owned(String::from_utf16_lossy(fname_units))
+                        };
                     let ok = self
                         .host()
                         .and_then(|host| host.host_query_port())
-                        .map(|query| query.font_available(&fname))
-                        .unwrap_or_else(|| COMPAT_QUERY_FONTS.contains(&fname.as_str()));
+                        .map(|query| query.font_available(fname.as_ref()))
+                        .unwrap_or_else(|| COMPAT_QUERY_FONTS.contains(&fname.as_ref()));
                     return Ok(Value::Int(if ok { 1 } else { 0 }));
                 }
                 // CLIENTWIDTH/CLIENTHEIGHT：优先取宿主只读查询端口的客户区脚本像素；
@@ -3296,11 +3328,132 @@ impl<S: FlatStmtSource> KernelExec<S> {
     /// - 类型错/常量/不能整体赋值文案照 Kotlin（`变量 X 不是整数变量` / `是常量，不能赋值` / `不能整体赋值`）；
     /// - 伪变量（PSEUDO）：整型静默返回；字符串仅 WINDOW_TITLE 写内核标题态（`window_title`，
     ///   宿主 OS 刷新在 host 面），其余静默返回。
+    /// VARSET 槽目标的整段直写快通道：LOCAL/ARG 无 REF、无 CONST 命中时一次 `fill`
+    /// 完成整段赋值，省去逐元素 `write_int_var`/`write_str_var` 的重复校验与分发。
+    /// 返回 false 交回逐元素路径，保持与单写路径一致的越界/CONST/REF 错误语义。
+    fn varset_fill_slot_fast(
+        &mut self,
+        dst: VarRef,
+        base: u32,
+        from: u32,
+        count: usize,
+        is_str: bool,
+        int_value: i64,
+        str_value: &ErbStr,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(f) = self.frames.last().copied() else {
+            return false;
+        };
+        let slot_range = |len: u32, base: u32| -> Option<(usize, usize)> {
+            let s = base.checked_add(from)?;
+            let e = s.checked_add(u32::try_from(count).ok()?)?;
+            if e > len {
+                return None;
+            }
+            Some((s as usize, e as usize))
+        };
+        match (dst, is_str) {
+            (VarRef::LocalInt(_), false) => {
+                if f.ref_len != 0 {
+                    return false;
+                }
+                let Some((s, e)) = slot_range(f.int_len, base) else {
+                    return false;
+                };
+                if s < 128 {
+                    let bits = (f.const_int_lo as u128) | ((f.const_int_hi as u128) << 64);
+                    let mask = if count >= 128 {
+                        u128::MAX
+                    } else {
+                        ((1u128 << count) - 1) << s
+                    };
+                    if bits & mask != 0 {
+                        return false;
+                    }
+                }
+                let pc = self.image().private_const_locals(f.fn_id);
+                if !pc.is_empty()
+                    && pc
+                        .iter()
+                        .any(|&(b, l, st)| !st && (s as u32) < b.saturating_add(l) && b < e as u32)
+                {
+                    return false;
+                }
+                let start = f.int_base as usize + s;
+                let Some(slice) = self.locals_int.get_mut(start..start + count) else {
+                    return false;
+                };
+                slice.fill(int_value);
+                true
+            }
+            (VarRef::ArgInt(_), false) => {
+                let Some((s, _)) = slot_range(f.arg_int_len, base) else {
+                    return false;
+                };
+                let start = f.arg_int_base as usize + s;
+                let Some(slice) = self.args_int.get_mut(start..start + count) else {
+                    return false;
+                };
+                slice.fill(int_value);
+                true
+            }
+            (VarRef::LocalStr(_), true) => {
+                if f.ref_len != 0 {
+                    return false;
+                }
+                let Some((s, e)) = slot_range(f.str_len, base) else {
+                    return false;
+                };
+                if s < 128 {
+                    let bits = (f.const_str_lo as u128) | ((f.const_str_hi as u128) << 64);
+                    let mask = if count >= 128 {
+                        u128::MAX
+                    } else {
+                        ((1u128 << count) - 1) << s
+                    };
+                    if bits & mask != 0 {
+                        return false;
+                    }
+                }
+                let pc = self.image().private_const_locals(f.fn_id);
+                if !pc.is_empty()
+                    && pc
+                        .iter()
+                        .any(|&(b, l, st)| st && (s as u32) < b.saturating_add(l) && b < e as u32)
+                {
+                    return false;
+                }
+                let start = f.str_base as usize + s;
+                let Some(slice) = self.locals_str.get_mut(start..start + count) else {
+                    return false;
+                };
+                slice.fill(Some(str_value.clone()));
+                true
+            }
+            (VarRef::ArgStr(_), true) => {
+                let Some((s, _)) = slot_range(f.arg_str_len, base) else {
+                    return false;
+                };
+                let start = f.arg_str_base as usize + s;
+                let Some(slice) = self.args_str.get_mut(start..start + count) else {
+                    return false;
+                };
+                slice.fill(str_value.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn exec_varset(&mut self, rec_id: u32) -> Result<(), ErbError> {
         let Some(rec) = self.image().varset_rec(rec_id) else {
             return Err(self.exec_error(ExecErrorKind::Internal, "varset record missing"));
         };
-        let name = String::from_utf16_lossy(self.image().string(rec.name_sid));
+        // 原名只在错误文案/伪变量识别等冷分支按需解码，热路径避免每次 VARSET 一次 UTF-16→String 堆分配。
+        let name_sid = rec.name_sid;
         let start_has = rec.start != NO_EXPR;
         let end_has = rec.end != NO_EXPR;
 
@@ -3419,11 +3572,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let mut end: i64 = if end_has { self.varset_endpoint(rec.end)? } else { default_end };
         // 语句层负端点闸（Kotlin StatementExecutor.kt:2218-2226；C# 由 SetValueAll 判但同文案同参数号）。
         if start_has && start < 0 {
+            let name = String::from_utf16_lossy(self.image().string(name_sid));
             return Err(self.code_error(&format!(
                 "VARSET命令的第3个参数({start})超出数组\"{name}\"的范围"
             )));
         }
         if end_has && end < 0 {
+            let name = String::from_utf16_lossy(self.image().string(name_sid));
             return Err(self.code_error(&format!(
                 "VARSET命令的第4个参数({end})超出数组\"{name}\"的范围"
             )));
@@ -3462,7 +3617,9 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 // WINDOW_TITLE 与普通赋值同走内核标题态 `KernelExec.window_title`
                 // （见 write_sys_str_at 的 PseudoKind::WindowTitle 分支）；
                 // 宿主 OS 窗口刷新由 host 壳层读取该态/端口完成，属禁改 host 面，exec 只落内核态。
-                if rec.is_str && name == "WINDOW_TITLE" {
+                if rec.is_str
+                    && String::from_utf16_lossy(self.image().string(name_sid)) == "WINDOW_TITLE"
+                {
                     self.window_title = str_value.clone();
                 }
                 Ok(())
@@ -3473,16 +3630,41 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 // Kotlin setAll 用户变量分支：1 维按 [start,end)；2/3 维 from=0,to=total 整块覆盖。
                 let from = if rank == 1 { start } else { 0 };
                 let to = if rank == 1 && end >= 0 { end } else { len };
-                self.varset_range(&name, len, from, to)?;
+                if from < 0 || from > len {
+                    let name = String::from_utf16_lossy(self.image().string(name_sid));
+                    return Err(self.code_error(&format!(
+                        "VARSET命令的第3个参数({from})超出数组\"{name}\"的范围"
+                    )));
+                }
+                if to > len {
+                    let name = String::from_utf16_lossy(self.image().string(name_sid));
+                    return Err(self.code_error(&format!(
+                        "VARSET命令的第4个参数({to})超出数组\"{name}\"的范围"
+                    )));
+                }
                 let base = rec.dst.index();
+                let count = (to - from) as usize;
+                if self.varset_fill_slot_fast(
+                    rec.dst,
+                    base,
+                    from as u32,
+                    count,
+                    rec.is_str,
+                    int_value,
+                    &str_value,
+                ) {
+                    return Ok(());
+                }
                 let mut e = from;
                 while e < to {
                     let Ok(off) = u32::try_from(e) else {
+                        let name = String::from_utf16_lossy(self.image().string(name_sid));
                         return Err(self.code_error(&format!(
                             "VARSET命令的第3个参数({e})超出数组\"{name}\"的范围"
                         )));
                     };
                     let Some(slot) = base.checked_add(off) else {
+                        let name = String::from_utf16_lossy(self.image().string(name_sid));
                         return Err(self.code_error(&format!(
                             "VARSET命令的第3个参数({e})超出数组\"{name}\"的范围"
                         )));

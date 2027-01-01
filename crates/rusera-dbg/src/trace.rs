@@ -1,5 +1,6 @@
 //! 观测式 `FlatStmtSource` 包装：内核每次 `op(pc)` 取指都被记录成可消费事件队列，
-//! 供 trace / 单步 / 断点 / 覆盖率使用；不改内核代码。
+//! 供 trace / 单步 / 断点 / 覆盖率使用；内核 `dispatch_step` 复用顶层取到的 op，
+//! 同一语句的一次执行只产生一次 `op(pc)` 观测。
 //!
 //! 去噪规则（对齐 vm.rs/dispatch.rs 的真实取指行为）：
 //! - 顶层 run 循环每次迭代取指 `op(pc)` 一次 → 记一条 `OpEvent`；
@@ -9,7 +10,6 @@
 //! - 调用栈由 pc→owner 与 CALL/RETURN 事件重建，不再记录无人消费的函数名解析队列。
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rusera_vm_exec::{FlatSourceHooks, FlatStmtSource, Site, StmtIdx, OP_ADD_ASSIGN, OP_DIV_ASSIGN};
@@ -21,9 +21,12 @@ pub struct OpEvent {
     pub op: u8,
 }
 
+/// 取指事件队列：`Vec` + 读游标，避免 `VecDeque` 每步的头尾搬移与重复分配。
+/// `take_ops_into` 会在清空后把游标归零；单步热路径每个 op 的取出仍是 O(1)。
 #[derive(Default)]
 struct State {
-    queue: VecDeque<OpEvent>,
+    queue: Vec<OpEvent>,
+    head: usize,
     pending_site: Option<u32>,
 }
 
@@ -58,12 +61,17 @@ impl<S: FlatStmtSource> TracingImage<S> {
     pub fn take_ops_into(&self, out: &mut Vec<OpEvent>) {
         let mut st = self.state.borrow_mut();
         out.clear();
-        out.extend(st.queue.drain(..));
+        if st.head < st.queue.len() {
+            out.extend_from_slice(&st.queue[st.head..]);
+        }
+        st.queue.clear();
+        st.head = 0;
     }
 
     /// 队列里尚未被消费的取指事件数（测试用）。
     pub fn pending_ops(&self) -> usize {
-        self.state.borrow().queue.len()
+        let st = self.state.borrow();
+        st.queue.len() - st.head
     }
 }
 
@@ -86,7 +94,7 @@ impl<S: FlatStmtSource> FlatSourceHooks for TracingImage<S> {
         let is_peek =
             st.pending_site.take() == Some(pc) && (OP_ADD_ASSIGN..=OP_DIV_ASSIGN).contains(&op);
         if !is_peek {
-            st.queue.push_back(OpEvent { pc, op });
+            st.queue.push(OpEvent { pc, op });
         }
         op
     }

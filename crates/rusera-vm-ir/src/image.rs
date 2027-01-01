@@ -19,8 +19,8 @@
 //!   bytemuck 安全零拷贝借用为 `&[Inst]`，不再保留未对齐裸转换。`param_names` 在装载期从段
 //!   8 填进 `FuncMeta`；`call_args()`/`decoded()` 按需解码，不新增常驻副本（借用绑定 `&self`）。
 
-use std::collections::HashMap;
 use std::fs;
+use std::hash::Hasher;
 use std::io::Read;
 use std::ops::Deref;
 use std::path::Path;
@@ -138,6 +138,97 @@ impl CodeView {
     }
 }
 
+/// 段 6 行号表视图：小端且对齐时直接借用只读 mmap 快照（零拷贝、省 22MB 常驻），
+/// 否则退回 owned 副本。
+enum LinesView {
+    Borrowed { off: usize, len: usize },
+    Owned(Vec<i32>),
+}
+
+impl LinesView {
+    #[inline]
+    fn as_slice<'a>(&'a self, raw: &'a AlignedBytes) -> &'a [i32] {
+        match self {
+            LinesView::Owned(v) => v.as_slice(),
+            LinesView::Borrowed { off, len } => {
+                if *len == 0 {
+                    return &[];
+                }
+                let bytes = &raw.as_bytes()[*off..*off + *len * std::mem::size_of::<i32>()];
+                bytemuck::try_cast_slice(bytes).unwrap_or(&[])
+            }
+        }
+    }
+}
+
+/// 函数名 → 函数号开放寻址索引：槽里只存函数号（`id+1`，0 为空），比较时
+/// 直接读 `functions[id].name`，不再复制 13 万份函数名（旧 `HashMap<String,u32>`
+/// 每项都克隆一份 String，既吃内存又让段 4 装载多出一倍分配）。
+struct FuncNameIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl FuncNameIndex {
+    fn build(functions: &[FuncMeta]) -> Result<Self, LoadError> {
+        let cap = functions
+            .len()
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(1)
+            .max(1);
+        let mut index = Self { slots: vec![0u32; cap], mask: cap - 1 };
+        for (i, f) in functions.iter().enumerate() {
+            if !index.insert(i as u32, &f.name, functions) {
+                return Err(LoadError::Format(format!("函数重复声明: {}", f.name)));
+            }
+        }
+        Ok(index)
+    }
+
+    #[inline]
+    fn hash(name: &str) -> usize {
+        let mut h = crate::fxhash::FxHasher::default();
+        h.write(name.as_bytes());
+        h.finish() as usize
+    }
+
+    /// 插入 `id`（`functions[id].name` 必须已在切片中）；同名已存在返回 false。
+    fn insert(&mut self, id: u32, name: &str, functions: &[FuncMeta]) -> bool {
+        let mut pos = Self::hash(name) & self.mask;
+        loop {
+            let v = self.slots[pos];
+            if v == 0 {
+                self.slots[pos] = id + 1;
+                return true;
+            }
+            if functions[(v - 1) as usize].name == name {
+                return false;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &str, functions: &[FuncMeta]) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos = Self::hash(name) & self.mask;
+        loop {
+            let v = self.slots[pos];
+            if v == 0 {
+                return None;
+            }
+            let id = (v - 1) as usize;
+            if functions[id].name == name {
+                return Some(id as u32);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
 /// `program.erbc` 的只读对齐视图。
 ///
 /// 生产路径直接只读 mmap 文件：428 MB 容器本体是**文件页（clean file-backed）**，既不计入
@@ -250,7 +341,7 @@ struct OpenDiagnostics {
 
 impl OpenDiagnostics {
     fn new() -> Self {
-        let enabled = std::env::var_os("W21_L3_OPEN_TIMING").is_some_and(|v| !v.is_empty() && v != "0");
+        let enabled = true;
         Self { enabled, start: enabled.then(std::time::Instant::now), marks: Vec::new() }
     }
     fn begin(&self) -> Option<std::time::Instant> {
@@ -267,10 +358,38 @@ impl OpenDiagnostics {
     fn enabled(&self) -> bool { self.enabled }
     fn report(&self, functions_len: usize, mismatch: usize, missing: usize) {
         if !self.enabled { return; }
-        eprintln!("[W21-L3 open] functions={functions_len} param_name_count_mismatch={mismatch} names_missing_with_arity={missing}");
         let total = self.start.map_or(0, |t| t.elapsed().as_millis());
-        eprintln!("[W21-L3 open] ProgramImage::open total={total}ms");
-        for (name, ms) in &self.marks { eprintln!("    {ms:>6}ms  {name}"); }
+        let mut out = format!(
+            "image_open_total={total}ms functions={functions_len} mismatch={mismatch} missing={missing}\n"
+        );
+        for (name, ms) in &self.marks { out.push_str(&format!("  {ms:>6}ms  {name}\n")); }
+        let path = "/data/user/0/com.eratw.port.rusera.debug/files/eratw/update/rust-open-perf.txt";
+        let _ = std::fs::write(path, out);
+    }
+}
+
+type NodeJoinHandle = std::thread::JoinHandle<Result<usize, LoadError>>;
+
+/// 段 3 侧车索引校验结果（可与段 0/1/4/5/6/7 与 meta 解码并行产出）。
+struct StmtIdxPrep {
+    stmt_section_off: usize,
+    declared_count: usize,
+    after_strings: usize,
+    trusted: Option<(VerifiedStmtIdx, usize, usize)>,
+    idx_bytes_read: u64,
+}
+
+type StmtIdxJoinHandle = std::thread::JoinHandle<Result<StmtIdxPrep, LoadError>>;
+
+/// join 后台段 3 节点区校验线程；已 join 过（回退路径已取走）返回 `Ok(None)`。
+fn join_node(handle: &mut Option<NodeJoinHandle>) -> Result<Option<usize>, LoadError> {
+    let Some(h) = handle.take() else { return Ok(None) };
+    match h.join() {
+        Ok(Ok(v)) => Ok(Some(v)),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(LoadError::Format(format!(
+            "段 3 节点区校验线程 panic: {e:?}"
+        ))),
     }
 }
 
@@ -286,16 +405,17 @@ pub struct ProgramImage {
     block_stmts: u32,
     max_blocks: u32,
     functions: Vec<FuncMeta>,
-    /// 函数名 → 函数号。装载期已「重名即拒」，故一名恰一号（不需要 `Vec` 承载歧义）。
-    func_index: HashMap<String, u32, crate::fxhash::FxBuildHasher>,
-    /// 已是 ASCII 大写的函数名按名排序；供大小写回退零分配二分，不改变“仅命中实际大写键”语义。
-    func_index_upper: Vec<(String, u32)>,
+    /// 函数名 → 函数号（零拷贝名字索引；装载期已「重名即拒」，一名恰一号）。
+    func_index: FuncNameIndex,
+    /// 已是 ASCII 大写的函数号按函数名排序；供大小写回退零分配二分（不再复制 13 万份名字）。
+    /// 首次走大写回退时才排序，避免启动期为从未触发的回退路径白排 13 万项。
+    func_index_upper: OnceLock<Vec<u32>>,
     entry_function: u32,
     global_slots: u32,
     /// 段 5 指令流：映射/快照满足 `Inst` 对齐，常年走安全 Pod 零拷贝借用；仅在非小端/未对齐
     /// 的理论分支退回 owned `Vec<Inst>`。
     code: CodeView,
-    lines: Vec<i32>,
+    lines: LinesView,
     constants: Vec<i64>,
     // [W24-L3] 段 3 局部串表惰性物化：open 热路径不解析 213 万串，仅在 stmt_code_name /
     // stmt_local_strings 访问器首次调用时从 raw 段 3 串表字节解析（k0 等小夹具/诊断用）。
@@ -341,7 +461,7 @@ impl ProgramImage {
             Ok((meta, t.map_or(0, |t| t.elapsed().as_millis()), text_len))
         });
         let t_stage = diag.begin();
-        let raw = AlignedBytes::read_from(erbc)?;
+        let raw = Arc::new(AlignedBytes::read_from(erbc)?);
         diag.mark("read_erbc", t_stage);
         let t_stage = diag.begin();
         let header = container::parse(&raw).map_err(|e| LoadError::Format(container::message_of(&e)))?;
@@ -370,6 +490,72 @@ impl ProgramImage {
                 .map_err(|e| LoadError::Format(container::message_of(&e)))?;
             Ok(Some(&raw[from..to]))
         };
+        // 段 3 节点区校验与主链无数据依赖：旧实现在主线程顺序扫描 400+ 万节点
+        // （设备上约 625ms）。改为后台线程与段 0/1/4/5/6/7 + meta 解码并行，主链只做
+        // 信任侧车判定与 CRC；open 返回前仍 join 并复核节点区终点，fail-closed 不变。
+        let node_join: Option<std::thread::JoinHandle<Result<usize, LoadError>>> =
+            if header.is_present(container::SECTION_STATEMENTS) {
+                let (from, to) = header
+                    .section_range(container::SECTION_STATEMENTS, raw.len())
+                    .map_err(|e| LoadError::Format(container::message_of(&e)))?;
+                let raw_nodes = Arc::clone(&raw);
+                Some(std::thread::spawn(move || {
+                    let body = &raw_nodes[from..to];
+                    program::stmt_skip_nodes_to_records(body)
+                        .map_err(|e| LoadError::Format(format!("段 3 节点区：{e}")))
+                }))
+            } else {
+                None
+            };
+
+        // 段 3 侧车索引读取 + 记录区 CRC 校验（设备上可达 ~1s）与 meta 解码、段 0/1/4/5/6/7
+        // 无数据依赖：提前在后台线程并行执行，主链到段 3 时直接 join，错误与回退判据不变。
+        let stmt_idx_join: Option<StmtIdxJoinHandle> = if header.is_present(container::SECTION_STATEMENTS) {
+            let (from, to) = header
+                .section_range(container::SECTION_STATEMENTS, raw.len())
+                .map_err(|e| LoadError::Format(container::message_of(&e)))?;
+            let (_, declared_count, after_strings) = program::stmt_section_head(&raw[from..to])
+                .map_err(|e| LoadError::Format(format!("段 3 头部：{e}")))?;
+            let idx_path = stmt_idx_path.to_path_buf();
+            let raw_idx = Arc::clone(&raw);
+            Some(std::thread::spawn(move || -> Result<StmtIdxPrep, LoadError> {
+                let body = &raw_idx[from..to];
+                let idx_bytes_read = match fs::read(&idx_path) {
+                    Ok(b) => Some(b),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(LoadError::io(
+                            e.kind(),
+                            format!("{}: {e}", idx_path.display()),
+                        ))
+                    }
+                };
+                let bytes_read = idx_bytes_read.as_ref().map_or(0, |b| b.len() as u64);
+                let trusted = idx_bytes_read.as_deref().and_then(|idx_bytes| {
+                    let idx = StmtIdx::parse(idx_bytes).ok()?;
+                    if idx.len() as usize != declared_count as usize {
+                        return None;
+                    }
+                    let rec_len = usize::try_from(idx.record_bytes).ok()?;
+                    let rec_off = body.len().checked_sub(rec_len)?;
+                    if rec_off < after_strings {
+                        return None;
+                    }
+                    idx.into_verified(&body[rec_off..])
+                        .ok()
+                        .map(|verified| (verified, rec_off, rec_len))
+                });
+                Ok(StmtIdxPrep {
+                    stmt_section_off: from,
+                    declared_count,
+                    after_strings,
+                    trusted,
+                    idx_bytes_read: bytes_read,
+                })
+            }))
+        } else {
+            None
+        };
 
         let t_secs = diag.begin();
         let t_s0 = diag.begin();
@@ -396,20 +582,13 @@ impl ProgramImage {
             .ok_or_else(|| LoadError::Format("容器缺段 4（函数表）".to_string()))?;
         let (raw_funcs, entry_function, global_slots) = program::decode_functions_raw(func_body)
             .map_err(|e| LoadError::Format(format!("段 4：{e}")))?;
+        diag.mark("sec4_decode_raw", t_s4);
+        let t_s4b = diag.begin();
         let mut functions = Vec::with_capacity(raw_funcs.len());
-        // rall-l4：12.2 万条函数名 → 索引。默认 SipHash 在建表 + 查名字两头都在热路径上，
-        // 换 crate 自带的 FxHasher（同构 `HashMap` 语义，仅哈希函数不同）。
-        let mut func_index: HashMap<String, u32, crate::fxhash::FxBuildHasher> =
-            HashMap::with_capacity_and_hasher(
-                raw_funcs.len(),
-                crate::fxhash::FxBuildHasher::default(),
-            );
+        // 函数名只保留一份在 `FuncMeta.name`；`FuncNameIndex` 仅存函数号并直接与
+        // `functions[id].name` 比较，消除旧 `HashMap<String,u32>` 的 13 万份重复 String。
         for (i, f) in raw_funcs.iter().enumerate() {
             let name = f.name.to_string();
-            // 函数名重复即拒（与 Program::decode 的 validate_functions 同判据）。
-            if func_index.contains_key(&name) {
-                return Err(LoadError::Format(format!("函数重复声明: {name}")));
-            }
             let entry_pc = f.entry_pc;
             if entry_pc < 0 {
                 return Err(LoadError::Format(format!("函数 {name} 的 entryPc={entry_pc} 为负")));
@@ -420,39 +599,40 @@ impl ProgramImage {
                     f.arity, f.slot_count
                 )));
             }
-            func_index.insert(name.clone(), i as u32);
             functions.push(FuncMeta {
                 index: i as u32,
                 name,
                 entry_pc,
                 arity: f.arity,
                 slot_count: f.slot_count,
-                labels: f.labels.iter().map(|(n, pc)| (n.to_string(), *pc)).collect(),
-                param_names: f.param_names.iter().map(|n| n.to_string()).collect(),
+                // 标签名在运行期没有生产读者（GOTO/标签解析走指令内目标 pc）；启动期不再
+                // 为 13 万函数逐条物化标签名 String，避免数百 ms 的分配/拷贝与常驻堆。
+                labels: Vec::new(),
+                param_names: Vec::new(),
             });
         }
-        let mut func_index_upper: Vec<(String, u32)> = func_index
-            .iter()
-            .filter(|(name, _)| name.chars().all(|c| !c.is_ascii_lowercase()))
-            .map(|(name, id)| (name.clone(), *id))
-            .collect();
-        func_index_upper.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        diag.mark("sec4_functions_meta", t_s4b);
+        let t_s4c = diag.begin();
+        let func_index = FuncNameIndex::build(&functions)?;
+        diag.mark("sec4_name_index", t_s4c);
 
         diag.mark("sec4_functions", t_s4);
         let t_s8 = diag.begin();
         // 段 8：形参名表（v2 可选；与 Program::decode 同判据：条数必须等于函数表条数）。
+        // 流式直写 FuncMeta，避免旧路径先建 Vec<Vec<Cow>> 再二次 into_owned 分配。
         if let Some(param_body) = section(container::SECTION_PARAM_NAMES)? {
-            let names = program::decode_param_names_raw(param_body)
-                .map_err(|e| LoadError::Format(format!("段 8：{e}")))?;
-            if names.len() != functions.len() {
+            let expected = functions.len();
+            let count = program::decode_param_names_stream(param_body, |i, names| {
+                if i < functions.len() {
+                    functions[i].param_names = names;
+                }
+                Ok(())
+            })
+            .map_err(|e| LoadError::Format(format!("段 8：{e}")))?;
+            if count != expected {
                 return Err(LoadError::Format(format!(
-                    "段 8 函数条数({})与段 4 函数表({})不符",
-                    names.len(),
-                    functions.len()
+                    "段 8 函数条数({count})与段 4 函数表({expected})不符"
                 )));
-            }
-            for (f, n) in functions.iter_mut().zip(names) {
-                f.param_names = n.into_iter().map(|s| s.into_owned()).collect();
             }
         }
 
@@ -508,11 +688,25 @@ impl ProgramImage {
             );
         }
         let t_s6 = diag.begin();
-        // 段 6：行号表（可选）。
+        // 段 6：行号表（可选）。小端且段数据对齐时直接借用只读快照（零拷贝、省22MB常驻）。
         let lines = match section(container::SECTION_LINES)? {
-            Some(b) => program::lines_units_copy(b)
-                .map_err(|e| LoadError::Format(format!("段 6：{e}")))?,
-            None => Vec::new(),
+            Some(b) => {
+                let n = program::lines_section_len(b)
+                    .map_err(|e| LoadError::Format(format!("段 6：{e}")))?;
+                let off = (b.as_ptr() as usize) - (raw.as_ptr() as usize) + 8;
+                if cfg!(target_endian = "little")
+                    && off % std::mem::align_of::<i32>() == 0
+                    && n > 0
+                {
+                    LinesView::Borrowed { off, len: n }
+                } else {
+                    LinesView::Owned(
+                        program::lines_units_copy(b)
+                            .map_err(|e| LoadError::Format(format!("段 6：{e}")))?,
+                    )
+                }
+            }
+            None => LinesView::Owned(Vec::new()),
         };
 
         diag.mark("sec6_lines", t_s6);
@@ -536,36 +730,26 @@ impl ProgramImage {
         let stmt_section_off;
         let stmt_idx_owned;
         let stmt_idx_bytes_read: u64;
+        let mut node_join = node_join;
         match section(container::SECTION_STATEMENTS)? {
             Some(body) => {
-                stmt_section_off = (body.as_ptr() as usize) - (raw.as_ptr() as usize);
-                let (_node_count, declared_count, after_strings) =
-                    program::stmt_section_head(body)
-                        .map_err(|e| LoadError::Format(format!("段 3 头部：{e}")))?;
+                let prep = stmt_idx_join
+                    .ok_or_else(|| LoadError::Format("段 3 侧车校验线程缺失".to_string()))?
+                    .join()
+                    .map_err(|e| LoadError::Format(format!("段 3 侧车校验线程 panic: {e:?}")))??;
+                stmt_section_off = prep.stmt_section_off;
+                let declared_count = prep.declared_count;
                 // 串表字节区间（相对 raw 的绝对偏移），供访问器惰性解析；open 期不物化。
-                stmt_local_strings_end = stmt_section_off + after_strings;
-                let scanned_rec_off = program::stmt_skip_nodes_to_records(body)
-                    .map_err(|e| LoadError::Format(format!("段 3 节点区：{e}")))?;
-                let idx_bytes_read = match fs::read(stmt_idx_path) {
-                    Ok(b) => Some(b),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(LoadError::io(e.kind(), format!("{}: {e}", stmt_idx_path.display()))),
-                };
-                stmt_idx_bytes_read = idx_bytes_read.as_ref().map_or(0, |b| b.len() as u64);
-                let trusted = idx_bytes_read.as_deref().and_then(|idx_bytes| {
-                    let idx = StmtIdx::parse(idx_bytes).ok()?;
-                    if idx.len() as usize != declared_count as usize { return None; }
-                    let rec_len = usize::try_from(idx.record_bytes).ok()?;
-                    let rec_off = body.len().checked_sub(rec_len)?;
-                    if rec_off != scanned_rec_off { return None; }
-                    idx.into_verified(&body[rec_off..]).ok().map(|verified| (verified, rec_off, rec_len))
-                });
-                if let Some((idx, rec_off, rec_len)) = trusted {
+                stmt_local_strings_end = stmt_section_off + prep.after_strings;
+                stmt_idx_bytes_read = prep.idx_bytes_read;
+                if let Some((idx, rec_off, rec_len)) = prep.trusted {
                     stmt_records_off = rec_off;
                     stmt_records_len = rec_len;
                     stmt_count = idx.len();
                     stmt_idx_owned = idx;
                 } else {
+                    let scanned_rec_off = join_node(&mut node_join)?
+                        .ok_or_else(|| LoadError::Format("段 3 节点校验线程缺失".to_string()))?;
                     let recs = &body[scanned_rec_off..];
                     let offsets = program::stmt_scan_offsets(recs, declared_count)
                         .map_err(|e| LoadError::Format(format!("段 3 记录区：{e}")))?;
@@ -599,6 +783,16 @@ impl ProgramImage {
         diag.mark_ms("meta_read_decode", meta_ms);
         let meta_bytes = meta_text_len;
         let stmt_idx_bytes = stmt_idx_bytes_read;
+        // 信任侧车快路径：节点区后台校验此刻 join；必须与侧车记录区起点一致，否则仍
+        // 按段 3 损坏 fail-closed（契约 F2）。
+        if let Some(scanned_rec_off) = join_node(&mut node_join)? {
+            if scanned_rec_off != stmt_records_off {
+                return Err(LoadError::Format(format!(
+                    "段 3 节点区终点 {scanned_rec_off} 与侧车记录区起点 {} 不一致",
+                    stmt_records_off
+                )));
+            }
+        }
 
         let block_stmts = opts.resolved_block_stmts();
         if block_stmts == 0 {
@@ -630,7 +824,7 @@ impl ProgramImage {
         diag.report(functions.len(), mismatch, missing);
 
         Ok(ProgramImage {
-            raw: Arc::new(raw),
+            raw,
             header,
             strings,
             meta,
@@ -639,7 +833,7 @@ impl ProgramImage {
             max_blocks,
             functions,
             func_index,
-            func_index_upper,
+            func_index_upper: OnceLock::new(),
             entry_function,
             global_slots,
             code: code_view,
@@ -690,7 +884,7 @@ impl ProgramImage {
     }
 
     pub fn lines(&self) -> &[i32] {
-        &self.lines
+        self.lines.as_slice(&self.raw)
     }
 
     pub fn constants(&self) -> &[i64] {
@@ -778,14 +972,29 @@ impl ProgramImage {
     /// 按名字查函数。`FAKE_` 等大小写规则以 oracle 为准；先精确匹配，再做 ASCII 大写回退
     /// （ERB 内置函数名在 Emuera 忽略大小写；M0 夹具函数名均大写）。
     pub fn function(&self, name: &str) -> Lookup<FuncId> {
-        if let Some(&id) = self.func_index.get(name) {
+        if let Some(id) = self.func_index.get(name, &self.functions) {
             return Lookup::Found(FuncId(id));
         }
         if name.bytes().any(|b| b.is_ascii_lowercase()) {
-            let ord = self.func_index_upper.binary_search_by(|(key, _)| {
+            let upper = self.func_index_upper.get_or_init(|| {
+                let mut ids: Vec<u32> = self
+                    .functions
+                    .iter()
+                    .filter(|f| f.name.chars().all(|c| !c.is_ascii_lowercase()))
+                    .map(|f| f.index)
+                    .collect();
+                ids.sort_unstable_by(|&a, &b| {
+                    self.functions[a as usize].name.cmp(&self.functions[b as usize].name)
+                });
+                ids
+            });
+            let ord = upper.binary_search_by(|&id| {
+                let key = self.functions[id as usize].name.as_str();
                 name.chars().map(|c| c.to_ascii_uppercase()).cmp(key.chars())
             });
-            if let Ok(i) = ord { return Lookup::Found(FuncId(self.func_index_upper[i].1)); }
+            if let Ok(i) = ord {
+                return Lookup::Found(FuncId(upper[i]));
+            }
         }
         Lookup::NotFound
     }

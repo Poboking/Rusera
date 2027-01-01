@@ -45,7 +45,9 @@ fn main() {
         for d in meta.private_dims.iter().filter(|d| {
             d.function_key == f.name
                 || meta.functions.iter().any(|m| {
-                    (m.key == d.function_key || m.name == d.function_key) && m.name == f.name
+                    (m.key.as_ref() == d.function_key.as_str()
+                        || m.name.as_ref() == d.function_key.as_str())
+                        && m.name.as_ref() == f.name.as_ref()
                 })
         }) {
             let s = &d.spec;

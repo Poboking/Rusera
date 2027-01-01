@@ -117,6 +117,11 @@ pub struct LazyStats {
 pub struct LazyTimingStats {
     /// 各函数成功 `lower_pc` 累计降级耗时（纳秒）。
     pub total_lower_ns: u128,
+    pub stmt_decode_ns: u128,
+    pub stmt_arena_ns: u128,
+    pub expr_arena_ns: u128,
+    pub prepare_ns: u128,
+    pub emit_ns: u128,
 }
 
 /// 懒降级运行期状态：boot 期产出的轻量元数据 + 每函数状态槽。
@@ -135,7 +140,7 @@ pub(crate) struct LazyState {
     pub(crate) private: PrivatePlan,
     pub(crate) fn_params: Vec<FuncParamSummary>,
     /// 函数名大写索引（声明序首项）；懒降级每个 FuncCall 不再扫整张函数表。
-    pub(crate) func_by_upper: HashMap<String, usize>,
+    pub(crate) func_by_upper: crate::lower_support::FnUpperIndex,
     pub(crate) sys_names: HashMap<String, VarType>,
     pub(crate) globals: GlobalPlan,
     pub(crate) global_int_base: u32,
@@ -213,6 +218,15 @@ struct BodyEmitTarget<'a> {
     deferred: &'a mut Vec<DeferredGap>,
 }
 
+#[derive(Default)]
+struct LowerPhaseAcc {
+    stmt_decode: u64,
+    stmt_arena: u64,
+    expr_arena: u64,
+    prepare: u64,
+    emit: u64,
+}
+
 impl LazyState {
     fn err<T>(erbc_pc: u32, what: impl Into<String>) -> Result<T, PrepareError> {
         Err(PrepareError {
@@ -231,6 +245,7 @@ impl LazyState {
         stmt_base: StmtIdx,
         image: &mut FlatImage,
         deferred: &mut Vec<DeferredGap>,
+        phases: &mut LowerPhaseAcc,
     ) -> Result<(StmtIdx, u32), PrepareError> {
         let n = (end_pc - ep) as usize;
         if n == 0 {
@@ -246,16 +261,21 @@ impl LazyState {
         let mapped_ref = self.mapped.as_deref();
         // 仅 mmap 路径需要：按本函数 [ep,end_pc) 的 statement marker 解码本函数语句池窗口；
         // owned/内存路径直接借用 prog.stmts，零解码零拷贝。
+        let __p = Instant::now();
         let local_stmts = self.decode_local_stmts(ep, end_pc)?;
+        phases.stmt_decode += __p.elapsed().as_nanos() as u64;
         // 极简壳下段 3 节点不常驻：按本函数语句引用的根节点局部解码（子节点递归），
         // 降级结束后随 local_arena 释放，不再常驻 1.13M 节点（~200 MB）。
+        let __p = Instant::now();
         let local_arena = match mapped_ref {
             Some(m) => Some(crate::StmtNodeArena::build(m, &local_stmts).map_err(|e| {
                 PrepareError { erbc_pc: ep, what: e }
             })?),
             None => None,
         };
+        phases.stmt_arena += __p.elapsed().as_nanos() as u64;
         // 段 2 表达式节点同样不常驻：仅按本函数指令引用的 `_EVAL_*` 根号局部解码。
+        let __p = Instant::now();
         let local_epool_arena = match self.mapped_expr.as_deref() {
             Some(me) => {
                 let mut roots: Vec<u32> = Vec::new();
@@ -286,6 +306,7 @@ impl LazyState {
             }
             None => None,
         };
+        phases.expr_arena += __p.elapsed().as_nanos() as u64;
         let epool: crate::ExprLookup<'_> = match &local_epool_arena {
             Some(a) => crate::ExprLookup::Local(a),
             None => match prog.exprs.as_ref() {
@@ -322,10 +343,14 @@ impl LazyState {
             sstr,
             stmts: stmts_view,
         };
+        let __p = Instant::now();
         let prepared = self.prepare_body_batch(ep, end_pc, stmt_base, view, image)?;
+        phases.prepare += __p.elapsed().as_nanos() as u64;
         let mut target = BodyEmitTarget { image, deferred };
+        let __p = Instant::now();
         let (window_end, gap_count) =
             self.emit_body_window(fi, ep, end_pc, view, prepared, &mut target)?;
+        phases.emit += __p.elapsed().as_nanos() as u64;
         let _ = fn_id;
         Ok((window_end, gap_count))
     }
@@ -598,7 +623,17 @@ impl LazyState {
         let cp = image.checkpoint_append();
         let deferred_len = deferred.len();
         let stmt_base = FlatStmtSource::stmt_count(image);
-        match self.lower_body(fn_id, fi, ep, end_pc, stmt_base, image, deferred) {
+        let mut phases = LowerPhaseAcc::default();
+        match self.lower_body(
+            fn_id,
+            fi,
+            ep,
+            end_pc,
+            stmt_base,
+            image,
+            deferred,
+            &mut phases,
+        ) {
             Ok((window_end, gap_count)) => {
                 image.set_func_window(fn_id, stmt_base, window_end);
                 self.slots[fi] = FnSlot::Lowered {
@@ -610,6 +645,28 @@ impl LazyState {
                 self.stats.lowered_statements += window_end - stmt_base;
                 self.stats.deferred_gaps += gap_count;
                 self.timing.total_lower_ns += t0.elapsed().as_nanos();
+                self.timing.stmt_decode_ns += phases.stmt_decode as u128;
+                self.timing.stmt_arena_ns += phases.stmt_arena as u128;
+                self.timing.expr_arena_ns += phases.expr_arena as u128;
+                self.timing.prepare_ns += phases.prepare as u128;
+                self.timing.emit_ns += phases.emit as u128;
+                if cfg!(target_os = "android") && self.stats.lowered_functions % 32 == 0 {
+                    let dump = format!(
+                        "n={} total={:.1}ms stmt_decode={:.1} stmt_arena={:.1} expr_arena={:.1} prepare={:.1} emit={:.1} stmts={}\n",
+                        self.stats.lowered_functions,
+                        self.timing.total_lower_ns as f64 / 1e6,
+                        self.timing.stmt_decode_ns as f64 / 1e6,
+                        self.timing.stmt_arena_ns as f64 / 1e6,
+                        self.timing.expr_arena_ns as f64 / 1e6,
+                        self.timing.prepare_ns as f64 / 1e6,
+                        self.timing.emit_ns as f64 / 1e6,
+                        self.stats.lowered_statements,
+                    );
+                    let _ = std::fs::write(
+                        "/data/user/0/com.eratw.port.rusera.debug/files/eratw/update/rust-lazy-perf.txt",
+                        dump,
+                    );
+                }
                 Ok(())
             }
             Err(pe) => {
@@ -655,6 +712,8 @@ pub(crate) fn boot_lazy(
     prog: Program<'static>,
     config: LazyBootConfig<'_>,
 ) -> Result<LazyBoot, AdapterError> {
+    let __bt0 = std::time::Instant::now();
+    let mut __bperf = String::new();
     let LazyBootConfig {
         call_args,
         image_funcs,
@@ -698,6 +757,8 @@ pub(crate) fn boot_lazy(
         mapped_expr.as_deref(),
     )?;
     let mut builder = ProgramBuilder::new();
+    __bperf.push_str(&format!("plan={}ms\n", __bt0.elapsed().as_millis()));
+    let __bt_summ = std::time::Instant::now();
     let fn_params = summarize_func_params(
         &prog,
         image_funcs,
@@ -708,7 +769,9 @@ pub(crate) fn boot_lazy(
         &mut builder,
     )?;
     register_private_defaults(&mut builder, &private);
+    __bperf.push_str(&format!("summarize={}ms\n", __bt_summ.elapsed().as_millis()));
     drop(lookup);
+    let __bt_funcs = std::time::Instant::now();
 
     // 函数表（entry/end 先置 0，首次降级成功后 `set_func_window` 发布）。
     for (fi, f) in prog.functions.iter().enumerate() {
@@ -792,6 +855,8 @@ pub(crate) fn boot_lazy(
         builder.set_func_param_defaults(fid, summary.defaults.clone());
     }
     // 命名变量表（GETVAR/GETVARS）：与 eager 同一套私有/全局绑定口径。
+    __bperf.push_str(&format!("func_loop={}ms\n", __bt_funcs.elapsed().as_millis()));
+    let __bt_named = std::time::Instant::now();
     let mut named = NamedVarTable::new(result_slots, count_base, count_slots);
     for (fi, plan) in private.by_func.iter().enumerate() {
         for (name, b) in plan {
@@ -892,7 +957,11 @@ pub(crate) fn boot_lazy(
         );
     }
     builder.set_block_blocks(1);
+    __bperf.push_str(&format!("named={}ms\n", __bt_named.elapsed().as_millis()));
+    let __bt_finish = std::time::Instant::now();
     let inner = builder.finish().map_err(AdapterError::Finish)?;
+    __bperf.push_str(&format!("finish={}ms total={}ms\n", __bt_finish.elapsed().as_millis(), __bt0.elapsed().as_millis()));
+    let _ = std::fs::write("/data/user/0/com.eratw.port.rusera.debug/files/eratw/update/rust-adapt-perf.txt", &__bperf);
     let n = entries.len();
     let lazy = LazyState {
         prog,

@@ -89,6 +89,13 @@ impl<'a> ExprNodeLookup for ExprLookup<'a> {
 /// 从 `MappedStmtPool` 按需解码其语句引用的节点及其子节点，降级结束即释放。
 pub(crate) struct StmtNodeArena {
     sorted: Vec<(u32, ExprNode)>,
+    /// 开放寻址定位表：槽存 `sorted` 下标 + 1（0=空），容量为节点数两倍以上，查询 O(1)。
+    lookup: Vec<u32>,
+}
+
+thread_local! {
+    /// 节点去重位图（按全局节点下标直接置位）：避免每函数建 SipHash `HashSet`。
+    static ARENA_VISITED_BITS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl StmtNodeArena {
@@ -97,26 +104,79 @@ impl StmtNodeArena {
         roots: &[u32],
         decode: &mut dyn FnMut(u32) -> Result<ExprNode, String>,
     ) -> Result<Self, String> {
-        let mut seen: std::collections::HashSet<u32> =
-            std::collections::HashSet::with_capacity(roots.len());
+        let words = (node_count as usize + 63) / 64;
+        let mut sorted: Vec<(u32, ExprNode)> = Vec::with_capacity(roots.len());
         let mut stack: Vec<u32> = Vec::with_capacity(roots.len());
-        for &r in roots {
-            if r < node_count && seen.insert(r) {
-                stack.push(r);
-            }
-        }
-        let mut sorted: Vec<(u32, ExprNode)> = Vec::with_capacity(seen.len());
-        while let Some(idx) = stack.pop() {
-            let node = decode(idx)?;
-            for child in node.child_indices() {
-                if child < node_count && seen.insert(child) {
-                    stack.push(child);
+        let mut touched: Vec<u32> = Vec::new();
+        let build_res: Result<(), String> = {
+            ARENA_VISITED_BITS.with(|cell| {
+                let mut bits = cell.borrow_mut();
+                if bits.len() < words {
+                    bits.resize(words, 0);
                 }
-            }
-            sorted.push((idx, node));
-        }
+                let mut mark = |idx: u32| -> bool {
+                    let w = (idx >> 6) as usize;
+                    let mask = 1u64 << (idx & 63);
+                    let word = &mut bits[w];
+                    if *word & mask != 0 {
+                        return false;
+                    }
+                    if *word == 0 {
+                        touched.push(w as u32);
+                    }
+                    *word |= mask;
+                    true
+                };
+                for &r in roots {
+                    if r < node_count && mark(r) {
+                        stack.push(r);
+                    }
+                }
+                let mut err: Option<String> = None;
+                let mut children: Vec<u32> = Vec::with_capacity(8);
+                while let Some(idx) = stack.pop() {
+                    let node = match decode(idx) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    node.child_indices_into(&mut children);
+                    for &child in &children {
+                        if child < node_count && mark(child) {
+                            stack.push(child);
+                        }
+                    }
+                    sorted.push((idx, node));
+                }
+                // 立即清掉本轮置过的字，位图保持全零供下一函数复用。
+                for &w in &touched {
+                    bits[w as usize] = 0;
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
+        };
+        build_res?;
         sorted.sort_by_key(|(k, _)| *k);
-        Ok(Self { sorted })
+        let n = sorted.len();
+        let mut lookup: Vec<u32> = Vec::new();
+        if n > 8 {
+            let cap = (n * 2).next_power_of_two().max(16);
+            lookup = vec![0u32; cap];
+            let mask = cap - 1;
+            for (pos, (k, _)) in sorted.iter().enumerate() {
+                let mut slot = ((*k).wrapping_mul(0x9E37_79B1) as usize) & mask;
+                while lookup[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                lookup[slot] = pos as u32 + 1;
+            }
+        }
+        Ok(Self { sorted, lookup })
     }
 
     pub(crate) fn build(
@@ -144,10 +204,27 @@ impl StmtNodeArena {
     #[inline]
     pub(crate) fn get(&self, idx: usize) -> Option<&ExprNode> {
         let key = u32::try_from(idx).ok()?;
-        self.sorted
-            .binary_search_by_key(&key, |(k, _)| *k)
-            .ok()
-            .map(|pos| &self.sorted[pos].1)
+        if self.lookup.is_empty() {
+            return self
+                .sorted
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, n)| n);
+        }
+        let mask = self.lookup.len() - 1;
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        loop {
+            let v = self.lookup[slot];
+            if v == 0 {
+                return None;
+            }
+            let pos = (v - 1) as usize;
+            let (k, node) = &self.sorted[pos];
+            if *k == key {
+                return Some(node);
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     #[inline]
@@ -1228,39 +1305,114 @@ impl PrivateInitTable {
     }
 }
 
+/// 函数名 ASCII 大写紧凑索引：开放寻址 + FNV-1a（按大写字节就地哈希，零 String 分配），
+/// 槽位只存 `fi+1`，直接拿原函数名 `eq_ignore_ascii_case` 复核。重复大写名保留声明序首个，
+/// 与旧 `HashMap<大写名, usize>` 的 `or_insert` 语义一致。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct FnUpperIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl FnUpperIndex {
+    #[inline]
+    fn upper_fnv1a(name: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in name.as_bytes() {
+            h ^= b.to_ascii_uppercase() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    pub(crate) fn build(prog: &Program<'_>) -> Self {
+        let n = prog.functions.len();
+        if n == 0 {
+            return Self::default();
+        }
+        let cap = n.saturating_mul(2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (fi, f) in prog.functions.iter().enumerate() {
+            let mut idx = (Self::upper_fnv1a(f.name.as_ref()) as usize) & mask;
+            loop {
+                let cur = slots[idx];
+                if cur == 0 {
+                    slots[idx] = (fi as u32) + 1;
+                    break;
+                }
+                let prev = (cur - 1) as usize;
+                if prog.functions[prev]
+                    .name
+                    .eq_ignore_ascii_case(f.name.as_ref())
+                {
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, name: &str, prog: &Program<'_>) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut idx = (Self::upper_fnv1a(name) as usize) & self.mask;
+        loop {
+            let cur = self.slots[idx];
+            if cur == 0 {
+                return None;
+            }
+            let fi = (cur - 1) as usize;
+            if prog.functions[fi].name.eq_ignore_ascii_case(name) {
+                return Some(fi);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 /// `program.meta` 函数表的一次性索引：替代 `private-dims`/函数循环里的线性函数查找，
 /// 口径与旧 `meta.functions.iter().find_map(...).or_else(...)` 完全一致。
 ///
 /// 同名字/同 key 可能重复：`by_query` 按 `meta.functions` 原始顺序保存候选，
 /// `by_prog_name` 只保留首次出现，`by_index` 只保留首个同 `index` 项。
+/// 全部采用排序紧凑切片 + 二分，避免 13 万条小 `Vec`/`HashMap` 桶的堆分配与启动开销。
 pub(crate) struct FunctionLookup<'p, 'm> {
     pub(crate) meta: &'m BootMeta,
-    pub(crate) by_query: HashMap<&'m str, Vec<usize>>,
-    pub(crate) by_prog_name: HashMap<&'p str, usize>,
-    pub(crate) by_index: HashMap<usize, usize>,
+    /// 按 (query, mi) 升序；同一 query 的候选即连续切片且保持 mi 原始顺序。
+    by_query: Vec<(&'m str, u32)>,
+    /// 按 (prog_name, fi) 升序；重复名首个即最小 fi。
+    by_prog_name: Vec<(&'p str, u32)>,
+    /// 按 (meta index, mi) 升序；重复 index 首个即最小 mi。
+    by_index: Vec<(u32, u32)>,
 }
 
 impl<'p, 'm> FunctionLookup<'p, 'm> {
     pub(crate) fn new(prog: &'p Program<'_>, meta: &'m BootMeta) -> Self {
-        // W25-L3：prog 名索引与 meta key/index 索引是两条互不依赖的只读遍历，放 scoped 线程
-        // 并行构建；三张 HashMap 各自独立、无共享可变状态，entry/or_insert 语义与旧串行逐字一致。
         let (by_prog_name, by_query, by_index) = std::thread::scope(|scope| {
             let h_meta = scope.spawn(|| {
-                let mut by_query: HashMap<&'m str, Vec<usize>> = HashMap::new();
-                let mut by_index: HashMap<usize, usize> = HashMap::new();
+                let mut by_query: Vec<(&'m str, u32)> = Vec::with_capacity(meta.functions.len() * 2);
+                let mut by_index: Vec<(u32, u32)> = Vec::with_capacity(meta.functions.len());
                 for (mi, fm) in meta.functions.iter().enumerate() {
-                    by_query.entry(fm.key.as_str()).or_default().push(mi);
-                    if fm.name != fm.key {
-                        by_query.entry(fm.name.as_str()).or_default().push(mi);
+                    let mi = mi as u32;
+                    by_query.push((fm.key.as_ref(), mi));
+                    if fm.name.as_ref() != fm.key.as_ref() {
+                        by_query.push((fm.name.as_ref(), mi));
                     }
-                    by_index.entry(fm.index as usize).or_insert(mi);
+                    by_index.push((fm.index, mi));
                 }
+                by_query.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                by_index.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 (by_query, by_index)
             });
-            let mut by_prog_name = HashMap::with_capacity(prog.functions.len());
+            let mut by_prog_name: Vec<(&'p str, u32)> = Vec::with_capacity(prog.functions.len());
             for (fi, f) in prog.functions.iter().enumerate() {
-                by_prog_name.entry(f.name.as_ref()).or_insert(fi);
+                by_prog_name.push((f.name.as_ref(), fi as u32));
             }
+            by_prog_name.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
             let (by_query, by_index) = h_meta.join().expect("function lookup meta worker panicked");
             (by_prog_name, by_query, by_index)
         });
@@ -1272,13 +1424,33 @@ impl<'p, 'm> FunctionLookup<'p, 'm> {
         }
     }
 
+    /// 该查询键的 meta 候选切片（按 mi 升序）；无候选为空切片。
+    #[inline]
+    pub(crate) fn candidates(&self, query: &str) -> &[(&'m str, u32)] {
+        let lo = self.by_query.partition_point(|(k, _)| *k < query);
+        if lo >= self.by_query.len() || self.by_query[lo].0 != query {
+            return &[];
+        }
+        let hi = self.by_query[lo..].partition_point(|(k, _)| *k == query) + lo;
+        &self.by_query[lo..hi]
+    }
+
+    #[inline]
+    fn prog_by_name(&self, query: &str) -> Option<usize> {
+        let lo = self.by_prog_name.partition_point(|(k, _)| *k < query);
+        self.by_prog_name
+            .get(lo)
+            .filter(|(k, _)| *k == query)
+            .map(|&(_, fi)| fi as usize)
+    }
+
     /// prog 函数名是否与 meta 记录直映：精确基名/规范名，或带 `#def_index` 标签后缀
     /// （W20-L2 B7：`EVENTEND#6241` 这类带 `#label` 的 prog 名与基名 meta `EVENTEND` 匹配）。
     pub(crate) fn prog_name_matches_meta(
         prog_name: &str,
         fm: &rusera_vm_ir::meta::FunctionMeta,
     ) -> bool {
-        if prog_name == fm.name || prog_name == fm.key {
+        if prog_name == &*fm.name || prog_name == &*fm.key {
             return true;
         }
         let labeled_key = format!("{}#{}", fm.key, fm.def_index);
@@ -1295,11 +1467,12 @@ impl<'p, 'm> FunctionLookup<'p, 'm> {
     }
 
     pub(crate) fn resolve(&self, prog: &Program<'_>, query: &str) -> Option<usize> {
-        if let Some(candidates) = self.by_query.get(query) {
+        let candidates = self.candidates(query);
+        if !candidates.is_empty() {
             // 第一遍：meta 候选的 index 直映（含 `#label` 后缀）优先，避免被首个候选的
             // 按名兜底提前带到同名无标签函数（如 EVENTEND 基名 → fi122295 而非 EVENTEND#6241）。
-            for &mi in candidates {
-                let fm = &self.meta.functions[mi];
+            for &(_, mi) in candidates {
+                let fm = &self.meta.functions[mi as usize];
                 let idx = fm.index as usize;
                 if idx < prog.functions.len()
                     && Self::prog_name_matches_meta(&prog.functions[idx].name, fm)
@@ -1308,26 +1481,30 @@ impl<'p, 'm> FunctionLookup<'p, 'm> {
                 }
             }
             // 第二遍（旧行为兜底）：候选规范名/基名 → prog 名最小位置。
-            for &mi in candidates {
-                let fm = &self.meta.functions[mi];
-                let by_name = self.by_prog_name.get(fm.name.as_str()).copied();
-                let by_key = self.by_prog_name.get(fm.key.as_str()).copied();
+            for &(_, mi) in candidates {
+                let fm = &self.meta.functions[mi as usize];
+                let by_name = self.prog_by_name(fm.name.as_ref());
+                let by_key = self.prog_by_name(fm.key.as_ref());
                 if let Some(pos) = by_name.into_iter().chain(by_key).min() {
                     return Some(pos);
                 }
             }
         }
         // 第三遍：query 本身就是 prog 函数名（含 `EVENTEND#6241` 带后缀名）。
-        self.by_prog_name.get(query).copied()
+        self.prog_by_name(query)
     }
 
     pub(crate) fn meta_function_by_index(
         &self,
         fi: usize,
     ) -> Option<&'m rusera_vm_ir::meta::FunctionMeta> {
-        self.by_index
-            .get(&fi)
-            .and_then(|&mi| self.meta.functions.get(mi))
+        let key = u32::try_from(fi).ok()?;
+        let lo = self.by_index.partition_point(|&(idx, _)| idx < key);
+        let &(idx, mi) = self.by_index.get(lo)?;
+        if idx != key {
+            return None;
+        }
+        self.meta.functions.get(mi as usize)
     }
 }
 
@@ -1371,22 +1548,6 @@ pub(crate) fn build_private_plan(
     // L06-P3-7：新侧车的每个 private-dim 自带权威 ownerDefIndex，归属只用 OwnerDefIndex 精确
     // 查表；函数体扫描只服务两件事：旧侧车（无 owner）的兼容归属，以及私有 REF 的
     // `REF X = Y` 绑定判定。全量权威且无 REF 时不扫描任何函数体。
-    let need_body_refs = meta
-        .private_dims
-        .iter()
-        .any(|d| d.owner_def_index.is_none() || d.spec.is_ref);
-    let body_refs = if need_body_refs {
-        Some(
-            private_owner::BodyRefIndex::build_with(prog, mapped).map_err(|e| {
-                AdapterError::Invalid {
-                    pc: 0,
-                    what: format!("函数体引用扫描失败: {e}"),
-                }
-            })?,
-        )
-    } else {
-        None
-    };
     let owner_def_index = if meta
         .private_dims
         .iter()
@@ -1396,8 +1557,52 @@ pub(crate) fn build_private_plan(
     } else {
         None
     };
+    // 只为真正需要裁决的函数扫描函数体：多候选旧侧车 dim 候选集 + 私有 REF 的归属函数。
+    let mut needed_body_fis: Vec<usize> = Vec::new();
+    for dim in &meta.private_dims {
+        if let Some(owner) = dim.owner_def_index {
+            if dim.spec.is_ref {
+                if let Some(idx) = &owner_def_index {
+                    if let Ok(Some(fi)) = idx.resolve(prog, lookup, dim, owner) {
+                        needed_body_fis.push(fi);
+                    }
+                }
+            }
+        } else {
+            let cands = lookup.candidates(dim.function_key.as_str());
+            if cands.len() > 1 {
+                for &(_, mi) in cands {
+                    let fm = &lookup.meta.functions[mi as usize];
+                    let idx = fm.index as usize;
+                    if idx < prog.functions.len()
+                        && FunctionLookup::prog_name_matches_meta(&prog.functions[idx].name, fm)
+                    {
+                        needed_body_fis.push(idx);
+                    }
+                }
+            }
+            if dim.spec.is_ref {
+                if let Some(fi) = lookup.resolve(prog, &dim.function_key) {
+                    needed_body_fis.push(fi);
+                }
+            }
+        }
+    }
+    let body_refs = if needed_body_fis.is_empty() {
+        None
+    } else {
+        Some(
+            private_owner::BodyRefIndex::build_with(prog, mapped, &needed_body_fis).map_err(
+                |e| AdapterError::Invalid {
+                    pc: 0,
+                    what: format!("函数体引用扫描失败: {e}"),
+                },
+            )?,
+        )
+    };
 
     let mut dim_owners = vec![usize::MAX; meta.private_dims.len()];
+    let empty_refs = private_owner::BodyRefIndex::default();
     for (dim_idx, dim) in meta.private_dims.iter().enumerate() {
         let fi = if let Some(owner) = dim.owner_def_index {
             owner_def_index
@@ -1409,9 +1614,7 @@ pub(crate) fn build_private_plan(
             private_owner::resolve_private_owner(
                 prog,
                 lookup,
-                body_refs
-                    .as_ref()
-                    .expect("legacy private-dim requires body reference index"),
+                body_refs.as_ref().unwrap_or(&empty_refs),
                 &dim.function_key,
                 &dim.name,
             )

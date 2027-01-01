@@ -555,9 +555,9 @@ struct LowerPlanView<'a> {
     count_slots: u32,
     private: &'a PrivatePlan,
     fn_params: &'a [FuncParamSummary],
-    /// 函数名 ASCII 大写 → 最小函数下标（构建一次，FuncCall 热路径 O(1)）。
+    /// 函数名 ASCII 大写 → 最小函数下标（紧凑开放寻址，构建一次，FuncCall 热路径 O(1)）。
     /// 与旧 `iter().position(eq_ignore_ascii_case)` 保持同一「声明序首个」裁决。
-    func_by_upper: &'a HashMap<String, usize>,
+    func_by_upper: &'a crate::lower_support::FnUpperIndex,
     /// A2：命名系统变量名（大写）→ 类型。来源 `rusera_vm_store::named_system_defs()`
     /// （跨语言表只导出不手抄：`VariableStore.kt:2400-2700` 的命名系统变量表）。
     sys_names: &'a HashMap<String, VarType>,
@@ -590,12 +590,8 @@ struct Lower<'a, 'b, B: LowerSink> {
 }
 
 /// 构建函数名大写索引（保留声明序首个，等价旧 `position(eq_ignore_ascii_case)`）。
-fn function_index_by_upper(prog: &Program<'_>) -> HashMap<String, usize> {
-    let mut index = HashMap::with_capacity(prog.functions.len());
-    for (fi, f) in prog.functions.iter().enumerate() {
-        index.entry(f.name.to_ascii_uppercase()).or_insert(fi);
-    }
-    index
+fn function_index_by_upper(prog: &Program<'_>) -> crate::lower_support::FnUpperIndex {
+    crate::lower_support::FnUpperIndex::build(prog)
 }
 
 /// 槽位基址 + 相对下标的统一溢出检查（lowering 期失败携带 pc 与所属域）。

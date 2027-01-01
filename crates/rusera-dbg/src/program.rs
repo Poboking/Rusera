@@ -7,6 +7,7 @@
 //! 调试器在装载后要为**全部**函数建立 pc→owner 表并统计语句/标记，因此这里必须走 eager
 //! 全量降级；运行期默认的懒降级镜像留给 exec/session 主链。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -72,6 +73,8 @@ pub struct Program {
     /// 只读共享映像。克隆 `Program`/建会话只增引用计数，不复制 FlatImage。
     pub image: Arc<AdaptedImage>,
     pub functions: Vec<DbgFunction>,
+    /// FnId → functions 下标；调用栈/按 fid 找函数走 O(1)，避免长表线性扫描。
+    fid_index: HashMap<i64, usize>,
 }
 
 /// `KernelExec` 需要拥有 `FlatStmtSource`；本 crate 不能为外部 `Arc` 实现外部 trait，
@@ -210,16 +213,23 @@ impl Program {
                 arg_str,
             });
         }
+        let mut fid_index = HashMap::with_capacity(functions.len());
+        for (idx, f) in functions.iter().enumerate() {
+            if f.fid >= 0 {
+                fid_index.entry(f.fid).or_insert(idx);
+            }
+        }
         Ok(Program {
             dir: dir.to_path_buf(),
             image,
             functions,
+            fid_index,
         })
     }
 
     /// 按 FnId 找调试函数表条目。
     pub fn find_by_fid(&self, fid: i64) -> Option<&DbgFunction> {
-        self.functions.iter().find(|f| f.fid == fid)
+        self.fid_index.get(&fid).and_then(|&i| self.functions.get(i))
     }
 
     /// 按 pc 归属的语句区间找函数（取区间包含 pc 者；不想扫表时可缓存）。

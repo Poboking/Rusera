@@ -571,14 +571,28 @@ fn h_call_by_name<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Resu
             // JUMP 位：尾调（原地替换当前帧），不写 TRY 命中位。
             let tail = is_jump;
             let name_value = e.eval_value(name)?;
-            let name_s = match name_value {
-                Value::Str(s) => String::from_utf16_lossy(s.units()),
-                Value::Int(v) => v.to_string(),
+            // 热路径：ASCII 函数名进栈缓冲零堆分配解析；非 ASCII/超长才回落 lossy String。
+            let mut name_buf = [0u8; 128];
+            let name_s: std::borrow::Cow<'_, str> = match &name_value {
+                Value::Str(s) => {
+                    let units = s.units();
+                    if units.len() <= name_buf.len() && units.iter().all(|&u| u < 128) {
+                        for (i, &u) in units.iter().enumerate() {
+                            name_buf[i] = u as u8;
+                        }
+                        std::borrow::Cow::Borrowed(
+                            std::str::from_utf8(&name_buf[..units.len()]).expect("ASCII units"),
+                        )
+                    } else {
+                        std::borrow::Cow::Owned(String::from_utf16_lossy(units))
+                    }
+                }
+                Value::Int(v) => std::borrow::Cow::Owned(v.to_string()),
                 Value::Real(_) => {
                     return Err(e.exec_error(ExecErrorKind::InvalidOperand, "real function name unsupported"))
                 }
             };
-            let found = e.image().resolve_function(&name_s);
+            let found = e.image().resolve_function(name_s.as_ref());
             let Some(callee) = found else {
                 if is_try {
                     if dst != NO_DST {
@@ -634,8 +648,21 @@ fn h_callform<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<A
             dst,
         } => {
             let name = e.expand_form(form)?;
-            let name_s = String::from_utf16_lossy(name.units());
-            let found = e.image().resolve_function(&name_s);
+            // 与 h_call_by_name 同口径：ASCII 名栈缓冲零堆分配解析。
+            let mut name_buf = [0u8; 128];
+            let units = name.units();
+            let name_s: std::borrow::Cow<'_, str> =
+                if units.len() <= name_buf.len() && units.iter().all(|&u| u < 128) {
+                    for (i, &u) in units.iter().enumerate() {
+                        name_buf[i] = u as u8;
+                    }
+                    std::borrow::Cow::Borrowed(
+                        std::str::from_utf8(&name_buf[..units.len()]).expect("ASCII units"),
+                    )
+                } else {
+                    std::borrow::Cow::Owned(String::from_utf16_lossy(units))
+                };
+            let found = e.image().resolve_function(name_s.as_ref());
             let callee = match found {
                 Some(c) => c,
                 None => {

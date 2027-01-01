@@ -52,7 +52,7 @@ pub(crate) struct LowerProgramPlan<'p, 'm> {
     pub(crate) global_total_int: u32,
     pub(crate) global_total_str: u32,
     pub(crate) sys_names: HashMap<String, VarType>,
-    pub(crate) func_by_upper: HashMap<String, usize>,
+    pub(crate) func_by_upper: crate::lower_support::FnUpperIndex,
     /// 仅 `meta == Some` 时存在；供随后的形参摘要按函数三方对账。
     pub(crate) lookup: Option<FunctionLookup<'p, 'm>>,
 }
@@ -124,6 +124,8 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
         return invalid(0, "code length exceeds u32");
     }
     let code_len = code_len_usize as u32;
+    let __pt0 = std::time::Instant::now();
+    let mut __pperf = String::new();
 
     // 1. 静态预扫描 + 借用视图（零拷贝）。
     let mut scan = Scan::default();
@@ -205,22 +207,6 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
         }
         entries.push(f.entry_pc as u32);
     }
-    let ends = compute_function_ends(&entries, code_len);
-    let mut pc_owner = vec![u32::MAX; code_len_usize];
-    for (fi, (&ep, &end)) in entries.iter().zip(ends.iter()).enumerate() {
-        for owner in &mut pc_owner[ep as usize..end as usize] {
-            if *owner != u32::MAX {
-                return invalid(
-                    ep,
-                    format!(
-                        "function `{}` overlaps function[{}] entry pc {ep}",
-                        prog.functions[fi].name, *owner
-                    ),
-                );
-            }
-            *owner = fi as u32;
-        }
-    }
     let result_slots = scan
         .max_result
         .saturating_add(1)
@@ -232,14 +218,6 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
     } else {
         0
     };
-    let base_global_int =
-        count_base
-            .checked_add(count_slots)
-            .ok_or_else(|| AdapterError::Invalid {
-                pc: 0,
-                what: "global slot count overflow".into(),
-            })?;
-
     // 3. 全局 plan 与私有 plan 的唯一构建次序。真实 seed plan 直接采用；
     //    只有 meta 的次级路径保持空 CSV/ERD seed 口径。
     let global_plan: GlobalPlan = match global_plan_override {
@@ -249,34 +227,84 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
             None => GlobalPlan::default(),
         },
     };
-    let lookup = meta.map(|m| FunctionLookup::new(prog, m));
-    let (private, dim_owners) = match meta {
-        Some(_) => build_private_plan(
-            prog,
-            meta.expect("meta checked above"),
-            lookup.as_ref().ok_or_else(|| AdapterError::Invalid {
+    let base_global_int =
+        count_base
+            .checked_add(count_slots)
+            .ok_or_else(|| AdapterError::Invalid {
                 pc: 0,
-                what: "FunctionLookup missing alongside BootMeta".into(),
-            })?,
-            tbase,
-            base_global_int,
-            0,
-            global_plan.real_slots,
-            mapped,
-        )?,
-        None => (
-            PrivatePlan {
-                by_func: vec![HashMap::new(); prog.functions.len()],
-                dyn_int: vec![0; prog.functions.len()],
-                dyn_str: vec![0; prog.functions.len()],
-                static_int: 0,
-                static_str: 0,
-                static_real_base: 0,
-                static_real_count: 0,
-            },
-            Vec::new(),
-        ),
-    };
+                what: "global slot count overflow".into(),
+            })?;
+
+    // 函数区间/PC owner、meta 函数索引、大写函数名索引三路互不依赖，与私有计划
+    // （只依赖 lookup）并行；主线程拿到 lookup 后立刻构建私有计划，与另两路重叠。
+    let (ends, pc_owner, lookup, private, dim_owners, func_by_upper) =
+        std::thread::scope(|scope| -> Result<_, AdapterError> {
+            let h_owner = scope.spawn(|| -> Result<(Vec<u32>, Vec<u32>), AdapterError> {
+                let ends = compute_function_ends(&entries, code_len);
+                let mut pc_owner = vec![u32::MAX; code_len_usize];
+                for (fi, (&ep, &end)) in entries.iter().zip(ends.iter()).enumerate() {
+                    for owner in &mut pc_owner[ep as usize..end as usize] {
+                        if *owner != u32::MAX {
+                            return invalid(
+                                ep,
+                                format!(
+                                    "function `{}` overlaps function[{}] entry pc {ep}",
+                                    prog.functions[fi].name, *owner
+                                ),
+                            );
+                        }
+                        *owner = fi as u32;
+                    }
+                }
+                Ok((ends, pc_owner))
+            });
+            let h_lookup = scope.spawn(|| meta.map(|m| FunctionLookup::new(prog, m)));
+            let h_upper = scope.spawn(|| function_index_by_upper(prog));
+
+            let lookup = h_lookup
+                .join()
+                .map_err(|_| AdapterError::Invalid {
+                    pc: 0,
+                    what: "FunctionLookup worker panicked".into(),
+                })?;
+            let (private, dim_owners) = match meta {
+                Some(_) => build_private_plan(
+                    prog,
+                    meta.expect("meta checked above"),
+                    lookup.as_ref().ok_or_else(|| AdapterError::Invalid {
+                        pc: 0,
+                        what: "FunctionLookup missing alongside BootMeta".into(),
+                    })?,
+                    tbase,
+                    base_global_int,
+                    0,
+                    global_plan.real_slots,
+                    mapped,
+                )?,
+                None => (
+                    PrivatePlan {
+                        by_func: vec![HashMap::new(); prog.functions.len()],
+                        dyn_int: vec![0; prog.functions.len()],
+                        dyn_str: vec![0; prog.functions.len()],
+                        static_int: 0,
+                        static_str: 0,
+                        static_real_base: 0,
+                        static_real_count: 0,
+                    },
+                    Vec::new(),
+                ),
+            };
+            let (ends, pc_owner) = h_owner.join().map_err(|_| AdapterError::Invalid {
+                pc: 0,
+                what: "function owner worker panicked".into(),
+            })??;
+            let func_by_upper = h_upper.join().map_err(|_| AdapterError::Invalid {
+                pc: 0,
+                what: "function upper index worker panicked".into(),
+            })?;
+            Ok((ends, pc_owner, lookup, private, dim_owners, func_by_upper))
+        })?;
+    __pperf.push_str(&format!("ends_owner={}ms functions={} code_len={}\n", __pt0.elapsed().as_millis(), prog.functions.len(), code_len));
     let global_int = base_global_int
         .checked_add(private.static_int)
         .ok_or_else(|| AdapterError::Invalid {
@@ -285,6 +313,7 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
         })?;
     let var_dims = VarDimsTable::from_plans(&private, &global_plan);
     let private_init = PrivateInitTable::from_plan(&private, prog.functions.len());
+    __pperf.push_str(&format!("private={}ms private_dims={}\n", __pt0.elapsed().as_millis(), meta.map(|m| m.private_dims.len()).unwrap_or(0)));
     let global_int_base = global_int;
     let global_str_base = private.static_str;
     let global_total_int = global_int
@@ -308,7 +337,8 @@ pub(crate) fn plan_lowering<'p, 'm, 't>(
             .entry(d.name.to_ascii_uppercase())
             .or_insert(d.typ);
     }
-    let func_by_upper = function_index_by_upper(prog);
+    __pperf.push_str(&format!("index={}ms total={}ms\n", __pt0.elapsed().as_millis(), __pt0.elapsed().as_millis()));
+    let _ = std::fs::write("/data/user/0/com.eratw.port.rusera.debug/files/eratw/update/rust-plan-perf.txt", &__pperf);
 
     Ok(LowerProgramPlan {
         epool,

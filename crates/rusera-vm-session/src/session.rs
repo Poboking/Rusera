@@ -312,6 +312,10 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+thread_local! {
+    static TICK_RESUME_NS: std::cell::Cell<(u128, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// 游戏会话：适配映像 + 内核执行器 + 状态机 + 输入队列 + 控制台/事件读出。
 ///
 /// 默认 `S = AdaptedImage`（`Session::open` 读 erbc 目录）；测试或上层可换任意
@@ -1138,6 +1142,8 @@ impl<S: FlatStmtSource> Session<S> {
     /// - `Finished`：空转；`Fault`：返回锁存错误。
     pub fn tick(&mut self, now_ms: u64) -> Result<TickReport, SessionError> {
         self.clock_ms = now_ms;
+        let __tick_t0 = std::time::Instant::now();
+        TICK_RESUME_NS.with(|c| c.set((0, 0)));
         let result = match self.state {
             SessionState::Fault => Err(self.fault.clone().unwrap_or_else(|| {
                 SessionError::Erb(ErbError::Internal {
@@ -1165,7 +1171,28 @@ impl<S: FlatStmtSource> Session<S> {
             },
         };
         // W28-L4：会话推进边界消费场景切换请求（一次性、旁路回调，不影响 tick 结果）。
+        let __before_scene = std::time::Instant::now();
         self.consume_scene_change_boundary();
+        if cfg!(target_os = "android") {
+            let total = __tick_t0.elapsed();
+            if total.as_millis() >= 60 {
+                let scene = __before_scene.elapsed();
+                let (rn, _re) = TICK_RESUME_NS.with(|c| c.get());
+                let other = total.as_nanos().saturating_sub(rn);
+                let msg = format!(
+                    "total={:.1}ms resume={:.1}ms other={:.1}ms scene={:.1}ms exec={}\n",
+                    total.as_secs_f64() * 1e3,
+                    rn as f64 / 1e6,
+                    other as f64 / 1e6,
+                    scene.as_secs_f64() * 1e3,
+                    result.as_ref().map(|r| r.executed).unwrap_or(0),
+                );
+                let _ = std::fs::write(
+                    "/data/user/0/com.eratw.port.rusera.debug/files/eratw/update/rust-tick-perf.txt",
+                    msg,
+                );
+            }
+        }
         result
     }
 
@@ -1210,7 +1237,10 @@ impl<S: FlatStmtSource> Session<S> {
 
     fn resume_slice(&mut self, now_ms: u64) -> Result<TickReport, SessionError> {
         let max = self.options.max_instructions;
-        match self.kernel.resume(max, now_ms) {
+        let __t = std::time::Instant::now();
+        let __r = self.kernel.resume(max, now_ms);
+        TICK_RESUME_NS.with(|c| c.set((__t.elapsed().as_nanos(), 0)));
+        match __r {
             Ok(ext) => self.finish_extended(ext),
             Err(e) => {
                 let se = SessionError::Call(e);
@@ -1293,11 +1323,13 @@ impl<S: FlatStmtSource> Session<S> {
         now_ms: u64,
     ) -> Result<TickReport, SessionError> {
         let max = self.options.max_instructions;
+        let __t = std::time::Instant::now();
         let result = match outcome {
             WaitOutcome::Satisfied(value) => self.kernel.resume_with(value, max, now_ms),
             WaitOutcome::TimedOut => self.kernel.resume_timeout(max, now_ms),
             WaitOutcome::Pending => return Ok(self.idle_report()),
         };
+        TICK_RESUME_NS.with(|c| c.set((__t.elapsed().as_nanos(), 0)));
         self.finish_resume_result(result)
     }
 

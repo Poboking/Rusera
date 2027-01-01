@@ -34,13 +34,13 @@ fn function_index_is_case_insensitive_and_keeps_first_declaration() {
     };
     let index = function_index_by_upper(&prog);
     assert_eq!(
-        index.get("README"),
-        Some(&0),
+        index.get("README", &prog),
+        Some(0),
         "声明序首个优先，与 position 等价"
     );
-    assert_eq!(index.get("MAIN"), Some(&1));
-    assert_eq!(index.get("BETA"), Some(&3));
-    assert_eq!(index.get("MISSING"), None);
+    assert_eq!(index.get("MAIN", &prog), Some(1));
+    assert_eq!(index.get("BETA", &prog), Some(3));
+    assert_eq!(index.get("MISSING", &prog), None);
 }
 
 #[test]
@@ -2263,18 +2263,18 @@ fn legacy_function_lookup(prog: &Program<'_>, meta: &BootMeta, query: &str) -> O
     meta.functions
         .iter()
         .find_map(|m| {
-            if m.key != query && m.name != query {
+            if &*m.key != query && &*m.name != query {
                 return None;
             }
             let idx = m.index as usize;
             if idx < prog.functions.len()
-                && (prog.functions[idx].name == m.name || prog.functions[idx].name == m.key)
+                && (prog.functions[idx].name == &*m.name || prog.functions[idx].name == &*m.key)
             {
                 Some(idx)
             } else {
                 prog.functions
                     .iter()
-                    .position(|f| f.name == m.name || f.name == m.key)
+                    .position(|f| f.name == &*m.name || f.name == &*m.key)
             }
         })
         .or_else(|| prog.functions.iter().position(|f| f.name == query))
@@ -2324,7 +2324,7 @@ fn indexed_function_lookup_matches_linear_reference_with_duplicates_and_bad_indi
     );
     assert_eq!(lookup.resolve(&prog, "NOPE"), None);
     assert_eq!(
-        lookup.meta_function_by_index(4).map(|fm| fm.key.as_str()),
+        lookup.meta_function_by_index(4).map(|fm| &*fm.key),
         Some("KX"),
         "duplicate index keeps the first meta entry"
     );

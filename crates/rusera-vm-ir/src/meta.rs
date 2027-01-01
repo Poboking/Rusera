@@ -43,8 +43,8 @@ pub struct BootMetaCounts {
 pub struct FunctionMeta {
     pub index: u32,
     pub def_index: u32,
-    pub key: String,
-    pub name: String,
+    pub key: std::sync::Arc<str>,
+    pub name: std::sync::Arc<str>,
     pub flags: u32,
     pub arg_int_count: u32,
     pub arg_str_count: u32,
@@ -102,7 +102,192 @@ pub struct DimParseConfig {
 }
 
 /// 解码 `.meta` 文本。失败 = 明文错误串（调用方包 `LoadError::Meta`）。
+///
+/// 启动性能：`functions`（13 万行）与 `private-dims`（2.8 万行）两段占 meta 解码
+/// 大头且与前面的 labels/files/data-sections 无数据依赖。先按行扫描定位这两段
+/// 边界，后台线程并行解析；主线程照旧顺序解析其余段，到对应位置直接接收结果并
+/// 仅按空行口径跳过原始行以对齐后续段。任何结构/语义错误都返回与顺序实现相同
+/// 的错误串；边界扫描失败则直接退回原顺序路径。
 pub fn decode<'t>(text: &'t str) -> Result<BootMeta, String> {
+    if let Some(markers) = scan_parallel_markers(text) {
+        return std::thread::scope(|scope| {
+            let (ftx, frx) = std::sync::mpsc::channel::<Result<Vec<FunctionMeta>, String>>();
+            let (ptx, prx) = std::sync::mpsc::channel::<Result<Vec<PrivateDim>, String>>();
+            scope.spawn(move || {
+                let _ = ftx.send(parse_functions_segment(&markers.functions));
+            });
+            scope.spawn(move || {
+                let _ = ptx.send(parse_private_dims_segment(&markers.private_dims));
+            });
+            decode_inner(text, Some(&frx), Some(&prx))
+        });
+    }
+    decode_inner(text, None, None)
+}
+
+struct ParallelSegment<'t> {
+    body: &'t str,
+    base_line: usize,
+    count: usize,
+}
+
+struct ParallelMarkers<'t> {
+    functions: ParallelSegment<'t>,
+    private_dims: ParallelSegment<'t>,
+}
+
+/// 仅扫行首关键字定位 `functions`/`private-dims` 段的字节区间与起始行号；
+/// 任一头部不是合法计数就返回 None（退回顺序解码，错误语义完全不变）。
+fn scan_parallel_markers(text: &str) -> Option<ParallelMarkers<'_>> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut ln = 0usize;
+    let mut f_head: Option<(usize, usize, usize)> = None;
+    let mut f_end: Option<usize> = None;
+    let mut p_head: Option<(usize, usize, usize)> = None;
+    let mut p_end: Option<usize> = None;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let nl = memchr_nl(&bytes[pos..]);
+        let mut line_end = pos + nl;
+        let mut next = line_end + 1;
+        if nl == bytes.len() - pos {
+            next = bytes.len();
+        }
+        if line_end > pos && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let line = std::str::from_utf8(&bytes[pos..line_end]).ok()?;
+        if let Some((k, rest)) = split_kw(line) {
+            match k {
+                "functions" if f_head.is_none() && f_end.is_none() => {
+                    let n = parse_u32(rest.trim(), ln).ok()? as usize;
+                    f_head = Some((next, ln + 1, n));
+                }
+                "global-dims" if f_head.is_some() && f_end.is_none() => {
+                    f_end = Some(line_start);
+                }
+                "private-dims" if f_end.is_some() && p_head.is_none() => {
+                    let n = parse_u32(rest.trim(), ln).ok()? as usize;
+                    p_head = Some((next, ln + 1, n));
+                }
+                "dim-config" if p_head.is_some() && p_end.is_none() => {
+                    p_end = Some(line_start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        pos = next;
+        ln += 1;
+    }
+    let (f_start, f_base, f_count) = f_head?;
+    let f_end = f_end?;
+    let (p_start, p_base, p_count) = p_head?;
+    let p_end = p_end?;
+    if f_start > f_end || p_start > p_end || f_end > text.len() || p_end > text.len() {
+        return None;
+    }
+    Some(ParallelMarkers {
+        functions: ParallelSegment {
+            body: &text[f_start..f_end],
+            base_line: f_base,
+            count: f_count,
+        },
+        private_dims: ParallelSegment {
+            body: &text[p_start..p_end],
+            base_line: p_base,
+            count: p_count,
+        },
+    })
+}
+
+#[inline]
+fn memchr_nl(bytes: &[u8]) -> usize {
+    match bytes.iter().position(|&b| b == b'\n') {
+        Some(i) => i,
+        None => bytes.len(),
+    }
+}
+
+struct SegReader<'t> {
+    lines: std::str::Lines<'t>,
+    next_line_no: usize,
+}
+
+impl<'t> SegReader<'t> {
+    fn new(seg: &ParallelSegment<'t>) -> Self {
+        Self { lines: seg.body.lines(), next_line_no: seg.base_line }
+    }
+    fn next_nonempty(&mut self) -> Result<(usize, &'t str), String> {
+        for line in self.lines.by_ref() {
+            let ln = self.next_line_no;
+            self.next_line_no += 1;
+            if is_blank(line) {
+                continue;
+            }
+            return Ok((ln, line));
+        }
+        Err("meta 意外结束".to_string())
+    }
+}
+
+fn parse_functions_segment(seg: &ParallelSegment<'_>) -> Result<Vec<FunctionMeta>, String> {
+    let mut r = SegReader::new(seg);
+    let mut out = Vec::with_capacity(seg.count.min(1 << 20));
+    let mut toks_buf: Vec<Tok<'_>> = Vec::new();
+    for _ in 0..seg.count {
+        let (ln, line) = r.next_nonempty()?;
+        let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
+        if k != "function" {
+            return Err(format!("第 {ln} 行：期望 function，实际 {k}"));
+        }
+        tokenize_into(&mut toks_buf, rest, ln)?;
+        out.push(parse_function(&toks_buf, ln)?);
+    }
+    Ok(out)
+}
+
+fn parse_private_dims_segment(seg: &ParallelSegment<'_>) -> Result<Vec<PrivateDim>, String> {
+    let mut r = SegReader::new(seg);
+    let mut out = Vec::with_capacity(seg.count.min(1 << 20));
+    let mut seen: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(seg.count.min(1 << 20));
+    let mut toks_buf: Vec<Tok<'_>> = Vec::new();
+    for _ in 0..seg.count {
+        let (ln, line) = r.next_nonempty()?;
+        let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
+        if k != "private-dim" {
+            return Err(format!("第 {ln} 行：期望 private-dim，实际 {k}"));
+        }
+        tokenize_into(&mut toks_buf, rest, ln)?;
+        let dim = parse_private_dim(&toks_buf, ln)?;
+        let key = match dim.owner_def_index {
+            Some(owner) => format!("o:{owner}\0{}", dim.name.to_uppercase()),
+            None => format!("k:{}\0{}", dim.function_key.to_uppercase(), dim.name),
+        };
+        if let Some(prev_ln) = seen.insert(key, ln) {
+            return Err(match dim.owner_def_index {
+                Some(owner) => format!(
+                    "第 {ln} 行 private-dim 同 owner 私有变量重复: ownerDefIndex={owner}/{}（首见第 {prev_ln} 行）",
+                    dim.name
+                ),
+                None => format!(
+                    "第 {ln} 行：private-dim 声明重复: {}/{}（首见第 {prev_ln} 行）",
+                    dim.function_key, dim.name
+                ),
+            });
+        }
+        out.push(dim);
+    }
+    Ok(out)
+}
+
+fn decode_inner<'t>(
+    text: &'t str,
+    functions_rx: Option<&std::sync::mpsc::Receiver<Result<Vec<FunctionMeta>, String>>>,
+    private_rx: Option<&std::sync::mpsc::Receiver<Result<Vec<PrivateDim>, String>>>,
+) -> Result<BootMeta, String> {
     // 容忍 BOM（产生器不写，但宿主拷贝可能带）。
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().enumerate().peekable();
@@ -192,15 +377,32 @@ pub fn decode<'t>(text: &'t str) -> Result<BootMeta, String> {
     tm.lap("datasec");
     // ---- functions ----
     let n = expect_count(&mut lines, "functions")?;
-    m.functions.reserve(n.min(1 << 20) as usize);
-    for _ in 0..n {
-        let (ln, line) = next_nonempty(&mut lines)?;
-        let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
-        if k != "function" {
-            return Err(format!("第 {ln} 行：期望 function，实际 {k}"));
+    if let Some(rx) = functions_rx {
+        let parsed = rx
+            .recv()
+            .map_err(|_| "meta functions 并行解码线程异常中断".to_string())??;
+        if parsed.len() != n as usize {
+            return Err(format!(
+                "第 {ln} 行：functions 并行解码条数 {} 与声明 {n} 不符",
+                parsed.len()
+            ));
         }
-        tokenize_into(&mut toks_buf, rest, ln)?;
-        m.functions.push(parse_function(&toks_buf, ln)?);
+        // 仅按空行口径推进原迭代器到 global-dims 段首，不重复分词/分配。
+        for _ in 0..n {
+            next_nonempty(&mut lines)?;
+        }
+        m.functions = parsed;
+    } else {
+        m.functions.reserve(n.min(1 << 20) as usize);
+        for _ in 0..n {
+            let (ln, line) = next_nonempty(&mut lines)?;
+            let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
+            if k != "function" {
+                return Err(format!("第 {ln} 行：期望 function，实际 {k}"));
+            }
+            tokenize_into(&mut toks_buf, rest, ln)?;
+            m.functions.push(parse_function(&toks_buf, ln)?);
+        }
     }
     tm.lap("functions");
     // ---- global-dims ----
@@ -233,41 +435,57 @@ pub fn decode<'t>(text: &'t str) -> Result<BootMeta, String> {
     tm.lap("global-dims");
     // ---- private-dims ----
     let n = expect_count(&mut lines, "private-dims")?;
-    m.private_dims.reserve(n.min(1 << 20) as usize);
-    let mut seen_private_dim: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(n.min(1 << 20) as usize);
-    for _ in 0..n {
-        let (ln, line) = next_nonempty(&mut lines)?;
-        let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
-        if k != "private-dim" {
-            return Err(format!("第 {ln} 行：期望 private-dim，实际 {k}"));
+    if let Some(rx) = private_rx {
+        let parsed = rx
+            .recv()
+            .map_err(|_| "meta private-dims 并行解码线程异常中断".to_string())??;
+        if parsed.len() != n as usize {
+            return Err(format!(
+                "private-dims 并行解码条数 {} 与声明 {n} 不符",
+                parsed.len()
+            ));
         }
-        tokenize_into(&mut toks_buf, rest, ln)?;
-        let dim = parse_private_dim(&toks_buf, ln)?;
-        // 旧侧车（无 owner 原子）保持原口径：`(function_key, name)` 精确去重；
-        // 新侧车按声明 owner 去重：同一 owner 下 ASCII 大小写不敏感的私有名仍是重复，
-        // 不同 owner 的同名声明（同名兄弟函数的私有变量）互相独立。
-        let key = match dim.owner_def_index {
-            Some(owner) => format!("o:{owner}\0{}", dim.name.to_uppercase()),
-            None => format!(
-                "k:{}\0{}",
-                dim.function_key.to_uppercase(),
-                dim.name
-            ),
-        };
-        if let Some(prev_ln) = seen_private_dim.insert(key, ln) {
-            return Err(match dim.owner_def_index {
-                Some(owner) => format!(
-                    "第 {ln} 行 private-dim 同 owner 私有变量重复: ownerDefIndex={owner}/{}（首见第 {prev_ln} 行）",
+        for _ in 0..n {
+            next_nonempty(&mut lines)?;
+        }
+        m.private_dims = parsed;
+    } else {
+        m.private_dims.reserve(n.min(1 << 20) as usize);
+        let mut seen_private_dim: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(n.min(1 << 20) as usize);
+        for _ in 0..n {
+            let (ln, line) = next_nonempty(&mut lines)?;
+            let (k, rest) = split_kw(line).ok_or_else(|| format!("第 {ln} 行语法错"))?;
+            if k != "private-dim" {
+                return Err(format!("第 {ln} 行：期望 private-dim，实际 {k}"));
+            }
+            tokenize_into(&mut toks_buf, rest, ln)?;
+            let dim = parse_private_dim(&toks_buf, ln)?;
+            // 旧侧车（无 owner 原子）保持原口径：`(function_key, name)` 精确去重；
+            // 新侧车按声明 owner 去重：同一 owner 下 ASCII 大小写不敏感的私有名仍是重复，
+            // 不同 owner 的同名声明（同名兄弟函数的私有变量）互相独立。
+            let key = match dim.owner_def_index {
+                Some(owner) => format!("o:{owner}\0{}", dim.name.to_uppercase()),
+                None => format!(
+                    "k:{}\0{}",
+                    dim.function_key.to_uppercase(),
                     dim.name
                 ),
-                None => format!(
-                    "第 {ln} 行：private-dim 声明重复: {}/{}（首见第 {prev_ln} 行）",
-                    dim.function_key, dim.name
-                ),
-            });
+            };
+            if let Some(prev_ln) = seen_private_dim.insert(key, ln) {
+                return Err(match dim.owner_def_index {
+                    Some(owner) => format!(
+                        "第 {ln} 行 private-dim 同 owner 私有变量重复: ownerDefIndex={owner}/{}（首见第 {prev_ln} 行）",
+                        dim.name
+                    ),
+                    None => format!(
+                        "第 {ln} 行：private-dim 声明重复: {}/{}（首见第 {prev_ln} 行）",
+                        dim.function_key, dim.name
+                    ),
+                });
+            }
+            m.private_dims.push(dim);
         }
-        m.private_dims.push(dim);
     }
     tm.lap("private-dims");
     // ---- dim-config ----
@@ -535,14 +753,17 @@ fn parse_function(toks: &[Tok<'_>], ln: usize) -> Result<FunctionMeta, String> {
         Tok::Str(s) => s.to_string(),
         _ => return Err(bad()),
     };
-    let key = match &toks[2] {
-        Tok::Str(s) => s.to_string(),
+    let key: &str = match &toks[2] {
+        Tok::Str(s) => s.as_ref(),
         _ => return Err(bad()),
     };
-    let name = match &toks[3] {
-        Tok::Str(s) => s.to_string(),
+    let name_raw: &str = match &toks[3] {
+        Tok::Str(s) => s.as_ref(),
         _ => return Err(bad()),
     };
+    // 真实语料 130,545 条函数 key 与 name 全部同串：共享同一份 Arc<str>，省一半名字分配。
+    let name: std::sync::Arc<str> = std::sync::Arc::from(name_raw);
+    let key = if key == name_raw { name.clone() } else { std::sync::Arc::from(key) };
     Ok(FunctionMeta {
         index,
         def_index,

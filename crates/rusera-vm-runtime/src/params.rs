@@ -135,9 +135,8 @@ pub(crate) fn classify_param(
     b: &mut ProgramBuilder,
 ) -> (bool, Option<ParamSlot>, Option<String>) {
     let (base, subs) = split_param_name(p);
-    let upper = base.to_ascii_uppercase();
-    if upper == "ARG" || upper == "ARGS" {
-        let is_str = upper == "ARGS";
+    if base.eq_ignore_ascii_case("ARG") || base.eq_ignore_ascii_case("ARGS") {
+        let is_str = base.eq_ignore_ascii_case("ARGS");
         let consts = match parse_param_subscripts(&subs) {
             Ok(c) => c,
             Err(e) => {
@@ -178,6 +177,7 @@ pub(crate) fn classify_param(
             None,
         );
     }
+    let upper = base.to_ascii_uppercase();
     match dims.get(&(fi, upper)) {
         Some(spec) => {
             let is_str = spec.is_str;
@@ -601,7 +601,7 @@ pub(crate) fn summarize_func_params(
     }
     let mut out = Vec::with_capacity(prog.functions.len());
     for (fi, f) in prog.functions.iter().enumerate() {
-        let param_names: Vec<&str> = match image_funcs {
+        let image_param_names: Option<&[String]> = match image_funcs {
             Some(funcs) => {
                 let image = funcs.get(fi).ok_or_else(|| AdapterError::Invalid {
                     pc: 0,
@@ -611,32 +611,66 @@ pub(crate) fn summarize_func_params(
                         funcs.len()
                     ),
                 })?;
-                image.param_names.iter().map(String::as_str).collect()
+                Some(image.param_names.as_slice())
             }
-            None => f.param_names.iter().map(|p| p.as_ref()).collect(),
+            None => None,
         };
         let mut s = FuncParamSummary::default();
-        for p in &param_names {
-            let (is_str, slot, reason) = classify_param(fi, f.name.as_ref(), p, &dims, private, b);
-            if is_str {
-                s.arg_str += 1;
-            } else {
-                s.arg_int += 1;
-            }
-            if let Some(ps) = slot {
-                match ps.target {
-                    ParamTarget::ArgInt(n) => {
-                        s.arg_int_len = s.arg_int_len.max(n.saturating_add(1));
+        let param_names_len;
+        match image_param_names {
+            Some(names) => {
+                param_names_len = names.len();
+                for p in names {
+                    let (is_str, slot, reason) =
+                        classify_param(fi, f.name.as_ref(), p.as_str(), &dims, private, b);
+                    if is_str {
+                        s.arg_str += 1;
+                    } else {
+                        s.arg_int += 1;
                     }
-                    ParamTarget::ArgStr(n) => {
-                        s.arg_str_len = s.arg_str_len.max(n.saturating_add(1));
+                    if let Some(ps) = slot {
+                        match ps.target {
+                            ParamTarget::ArgInt(n) => {
+                                s.arg_int_len = s.arg_int_len.max(n.saturating_add(1));
+                            }
+                            ParamTarget::ArgStr(n) => {
+                                s.arg_str_len = s.arg_str_len.max(n.saturating_add(1));
+                            }
+                            ParamTarget::Var(_) => {}
+                        }
+                        s.params.push(ps);
                     }
-                    ParamTarget::Var(_) => {}
+                    if s.unsupported.is_none() {
+                        s.unsupported = reason;
+                    }
                 }
-                s.params.push(ps);
             }
-            if s.unsupported.is_none() {
-                s.unsupported = reason;
+            None => {
+                param_names_len = f.param_names.len();
+                for p in &f.param_names {
+                    let (is_str, slot, reason) =
+                        classify_param(fi, f.name.as_ref(), p.as_ref(), &dims, private, b);
+                    if is_str {
+                        s.arg_str += 1;
+                    } else {
+                        s.arg_int += 1;
+                    }
+                    if let Some(ps) = slot {
+                        match ps.target {
+                            ParamTarget::ArgInt(n) => {
+                                s.arg_int_len = s.arg_int_len.max(n.saturating_add(1));
+                            }
+                            ParamTarget::ArgStr(n) => {
+                                s.arg_str_len = s.arg_str_len.max(n.saturating_add(1));
+                            }
+                            ParamTarget::Var(_) => {}
+                        }
+                        s.params.push(ps);
+                    }
+                    if s.unsupported.is_none() {
+                        s.unsupported = reason;
+                    }
+                }
             }
         }
         // [rall-4] 段 8 形参名可能少于声明形参：stub/禁载函数按定义括号给 arity，
@@ -649,7 +683,7 @@ pub(crate) fn summarize_func_params(
             Some(funcs) => funcs.get(fi).map(|im| im.param_count()).unwrap_or(0),
             None => f.arity.max(0) as usize,
         };
-        if param_names.len() < declared_count {
+        if param_names_len < declared_count {
             // 缺名形参的 int/str 归属只能取自 meta 的逐函数声明计数；两者矛盾时以 arity
             // 为准（全部记 int 桶，`bindBuckets` 的保守侧）。
             let (meta_int, meta_str) = match (meta, lookup) {
@@ -670,7 +704,7 @@ pub(crate) fn summarize_func_params(
                 s.unsupported = Some(format!(
                     "function `{}` 段 8 只有 {}/{} 个形参名：缺名形参无法逐位绑定",
                     f.name,
-                    param_names.len(),
+                    param_names_len,
                     declared_count
                 ));
             }
@@ -680,36 +714,38 @@ pub(crate) fn summarize_func_params(
         s.arg_int_len = s.arg_int_len.max(s.arg_int);
         s.arg_str_len = s.arg_str_len.max(s.arg_str);
         // 逐位默认值（只收 int/str 字面量；`CallDefaults.kt:55-70`、`BootMetadata.kt:2489-2510`）。
-        let key = match meta {
-            Some(_) => lookup
-                .expect("FunctionLookup must be built alongside BootMeta")
-                .meta_function_by_index(fi)
-                .map(|fm| fm.key.to_ascii_uppercase())
-                .unwrap_or_else(|| f.name.to_ascii_uppercase()),
-            None => f.name.to_ascii_uppercase(),
-        };
-        if let Some(payload) = defaults_payload.get(&key) {
-            match parse_param_defaults(payload, b) {
-                Ok(defs) => {
-                    if defs.len() != param_names.len() {
+        if !defaults_payload.is_empty() {
+            let key_owned = match meta {
+                Some(_) => lookup
+                    .expect("FunctionLookup must be built alongside BootMeta")
+                    .meta_function_by_index(fi)
+                    .map(|fm| fm.key.to_ascii_uppercase())
+                    .unwrap_or_else(|| f.name.to_ascii_uppercase()),
+                None => f.name.to_ascii_uppercase(),
+            };
+            if let Some(payload) = defaults_payload.get(key_owned.as_str()) {
+                match parse_param_defaults(payload, b) {
+                    Ok(defs) => {
+                        if defs.len() != param_names_len {
+                            if s.unsupported.is_none() {
+                                s.unsupported = Some(format!(
+                                    "function `{}` param-defaults length {} disagrees with param count {}",
+                                    f.name,
+                                    defs.len(),
+                                    param_names_len
+                                ));
+                            }
+                        } else {
+                            s.defaults = defs;
+                        }
+                    }
+                    Err(e) => {
                         if s.unsupported.is_none() {
                             s.unsupported = Some(format!(
-                                "function `{}` param-defaults length {} disagrees with param count {}",
-                                f.name,
-                                defs.len(),
-                                param_names.len()
+                                "function `{}` param-defaults payload rejected: {e}",
+                                f.name
                             ));
                         }
-                    } else {
-                        s.defaults = defs;
-                    }
-                }
-                Err(e) => {
-                    if s.unsupported.is_none() {
-                        s.unsupported = Some(format!(
-                            "function `{}` param-defaults payload rejected: {e}",
-                            f.name
-                        ));
                     }
                 }
             }

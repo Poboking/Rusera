@@ -937,7 +937,7 @@ mod tests {
         assert!(gid.unsupported.is_none());
         let ver = plan.lookup("now_version").expect("case-insensitive lookup");
         assert_eq!((ver.base, ver.len), (1, 1));
-        let s = plan.lookup("RUSERA_VERSION").expect("DIMS const registered");
+        let s = plan.lookup("eratw_version").expect("DIMS const registered");
         assert_eq!((s.is_str, s.base, s.len), (true, 0, 1));
         let hexv = plan.lookup("hexv").expect("hex literal");
         let bit = plan.lookup("bit").expect("power literal");

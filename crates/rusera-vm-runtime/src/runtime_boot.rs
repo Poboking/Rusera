@@ -144,8 +144,13 @@ impl RuntimeBoot {
         use_erd: bool,
         options: LoadOptions,
     ) -> Result<Self, RuntimeBootError> {
+        let perf_start = std::time::Instant::now();
+        let perf_file = game_root.join("update").join("rusera-boot-perf.txt");
+        let mut perf_out = String::new();
+        let t_image = std::time::Instant::now();
         let image = ProgramImage::open(erbc_path, meta_path, stmt_idx_path, &options)
             .map_err(RuntimeBootError::Load)?;
+        perf_out.push_str(&format!("image_open={}ms\n", t_image.elapsed().as_millis()));
         // IR 打开成功后再启动预取线程，避免装载失败路径遗留 detached worker。
         let erd_handle = if use_erd {
             let root = game_root.to_path_buf();
@@ -159,18 +164,30 @@ impl RuntimeBoot {
         // 1.3–1.8s CPU）与主线程 decls/bundle/global_plan（CSV/ERD 装载，约 0.3–0.5s）无数据
         // 依赖，放 scoped 线程并行；join 后走 `from_owned_image_program` 跳过重复 decoded。
         // r26 的 ERD 发现句柄仍在 bundle 内 join（与 CSV 构建并行），不受影响。
-        let (game_data, global_plan, decode_join, mapped_join, expr_join) =
+        let (game_data, global_plan, decode_join, mapped_join, expr_join, phase_ms) =
             std::thread::scope(|s| {
-                let decode_handle =
-                    s.spawn(|| image.decoded_lazy_shell_compact().map(|p| p.into_owned()));
-                let mapped_handle = s.spawn(|| image.mapped_stmt_pool());
-                let expr_handle = s.spawn(|| image.mapped_expr_pool());
+                let decode_handle = s.spawn(|| {
+                    let t = std::time::Instant::now();
+                    let r = image.decoded_lazy_shell_compact().map(|p| p.into_owned());
+                    (r, t.elapsed().as_millis())
+                });
+                let mapped_handle = s.spawn(|| {
+                    let t = std::time::Instant::now();
+                    let r = image.mapped_stmt_pool();
+                    (r, t.elapsed().as_millis())
+                });
+                let expr_handle = s.spawn(|| {
+                    let t = std::time::Instant::now();
+                    let r = image.mapped_expr_pool();
+                    (r, t.elapsed().as_millis())
+                });
             // r26：先从镜像 meta 轻量投影 ERD 声明（不建整份空 seed GlobalPlan），解开
             // bundle↔adapted 循环；再载 CSV/ERD seed，最后以真实 seed plan 装配 adapted，
             // 使 boot_lazy 烤入的内层 plan 与外层同源（r25 seed-threading）。
             // 第一遍在真实 VariableSize 装载后投影声明（VARSIZE 已可折）；名字表装载后
             // 若有依赖 GETNUM 的维度解析出更大 extent，再以最终声明做至多两轮不动点重载。
             let mut used_decls = Vec::new();
+            let t_bundle = std::time::Instant::now();
             let mut game_data = load_game_data_bundle_resolved_with_erd_handle(
                 game_root,
                 use_erd,
@@ -205,6 +222,8 @@ impl RuntimeBoot {
                     Arc::new(std::mem::take(&mut game_data.keyword_fold)),
                 )
             });
+            let bundle_ms = t_bundle.elapsed().as_millis();
+            let t_plan = std::time::Instant::now();
             let global_plan = build_global_plan_shared(
                 image.meta(),
                 Arc::clone(&shared_var_sizes),
@@ -222,11 +241,13 @@ impl RuntimeBoot {
                 decode_handle.join(),
                 mapped_handle.join(),
                 expr_handle.join(),
+                (bundle_ms, t_plan.elapsed().as_millis()),
             )
         });
+        let (bundle_ms, plan_ms) = phase_ms;
         let decoded_prog = match decode_join {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
+            Ok((Ok(p), ms)) => { perf_out.push_str(&format!("decode_shell={ms}ms\n")); p }
+            Ok((Err(e), _)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
             Err(e) => {
                 return Err(RuntimeBootError::Adapt(AdapterError::Decode(format!(
                     "decoded 线程 panic: {e:?}"
@@ -234,8 +255,8 @@ impl RuntimeBoot {
             }
         };
         let mapped_pool = match mapped_join {
-            Ok(Ok(m)) => std::sync::Arc::new(m),
-            Ok(Err(e)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
+            Ok((Ok(m), ms)) => { perf_out.push_str(&format!("mapped_stmt={ms}ms\n")); std::sync::Arc::new(m) }
+            Ok((Err(e), _)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
             Err(e) => {
                 return Err(RuntimeBootError::Adapt(AdapterError::Decode(format!(
                     "mapped pool 线程 panic: {e:?}"
@@ -243,8 +264,8 @@ impl RuntimeBoot {
             }
         };
         let expr_pool = match expr_join {
-            Ok(Ok(m)) => std::sync::Arc::new(m),
-            Ok(Err(e)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
+            Ok((Ok(m), ms)) => { perf_out.push_str(&format!("mapped_expr={ms}ms\n")); std::sync::Arc::new(m) }
+            Ok((Err(e), _)) => return Err(RuntimeBootError::Adapt(AdapterError::Decode(e.to_string()))),
             Err(e) => {
                 return Err(RuntimeBootError::Adapt(AdapterError::Decode(format!(
                     "mapped expr pool 线程 panic: {e:?}"
@@ -254,6 +275,7 @@ impl RuntimeBoot {
         // 真实 plan 传入 boot_lazy：槽位基址/初值/var_dims 在烤入前即按真实折叠布局确定，
         // 避免事后替换 LazyState.globals 导致的全局槽越界（r24 已证伪事后注入）。
         // 段 2/段 3 节点与语句、局部串全部不物化进 `Program`（极简壳），由映射池按需供给。
+        let t_adapt = std::time::Instant::now();
         let adapted = AdaptedImage::from_shell_owned_with_expr(
             &image,
             decoded_prog,
@@ -262,6 +284,12 @@ impl RuntimeBoot {
             Some(expr_pool),
         )
         .map_err(RuntimeBootError::Adapt)?;
+        perf_out.push_str(&format!(
+            "bundle={bundle_ms}ms plan={plan_ms}ms adapt={}ms scope_total_from_image≈? total_before_advise={}ms\n",
+            t_adapt.elapsed().as_millis(),
+            perf_start.elapsed().as_millis(),
+        ));
+        let _ = std::fs::write(&perf_file, &perf_out);
         // 解码与适配结束后 erbc 只读映射的主要访问已完成：立即让内核回收 clean file-backed
         // 驻留页（映射保持有效，后续按需缺页回读）。这一步把启动期 touched 的 200+ MB 文件页
         // 从 PSS 中释放，但不改变任何零拷贝视图/语义。

@@ -2358,9 +2358,72 @@ impl ImageTables {
     }
 }
 
+/// 函数名精确索引：开放寻址 + FNV-1a，直接比较 `FuncMeta.name`，不持有
+/// 13 万份名字 String 克隆；内存只占紧凑 `Vec<u32>`，解析无 SipHash。
+#[derive(Clone, Debug, PartialEq, Default)]
+struct FuncNameIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl FuncNameIndex {
+    #[inline]
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn build(funcs: &[FuncMeta]) -> Result<Self, &'static str> {
+        if funcs.is_empty() {
+            return Ok(Self::default());
+        }
+        let cap = (funcs.len().saturating_mul(2)).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (i, f) in funcs.iter().enumerate() {
+            let mut idx = (Self::fnv1a(f.name.as_bytes()) as usize) & mask;
+            loop {
+                let cur = slots[idx];
+                if cur == 0 {
+                    slots[idx] = (i as u32) + 1;
+                    break;
+                }
+                if funcs[(cur - 1) as usize].name == f.name {
+                    return Err("duplicate function name");
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Ok(Self { slots, mask })
+    }
+
+    #[inline]
+    fn get(&self, name: &str, funcs: &[FuncMeta]) -> Option<FnId> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut idx = (Self::fnv1a(name.as_bytes()) as usize) & self.mask;
+        loop {
+            let cur = self.slots[idx];
+            if cur == 0 {
+                return None;
+            }
+            let id = cur - 1;
+            if funcs[id as usize].name == name {
+                return Some(id);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlatImage {
-    name_index: HashMap<String, FnId>,
+    name_index: FuncNameIndex,
     /// 所有逻辑主表、元数据与运行时表均归此共享结构；FlatImage 只额外持有函数名索引。
     tables: ImageTables,
 }
@@ -2838,12 +2901,7 @@ impl FlatImage {
     /// 懒降级回滚：整张共享表恢复，并从恢复后的 funcs 重建精确名字索引。
     pub fn rollback(&mut self, cp: &FlatImageCheckpoint) {
         self.tables.clone_from(&cp.tables);
-        self.name_index = self
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.clone(), i as FnId))
-            .collect();
+        self.name_index = FuncNameIndex::build(&self.funcs).unwrap_or_default();
     }
 }
 
@@ -3031,8 +3089,28 @@ impl FlatStmtSource for FlatImage {
     fn resolve_function(&self, name: &str) -> Option<FnId> {
         // W16-L1：动态 `_CALL_BY_NAME` 拼出的名字可能与 erbc 函数表声明大小写不同
         // （如声明 `MAP紹介_0`、运行期拼出 `Map紹介_0`）；精确未命中时按 ASCII 大写
-        // 回退，口径与 `ProgramImage::function` 一致。
-        resolve_name_exact_then_upper(&self.name_index, name).copied()
+        // 回退，口径与 `ProgramImage::function` 一致。ASCII 栈缓冲免堆分配。
+        if let Some(id) = self.name_index.get(name, &self.funcs) {
+            return Some(id);
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() <= 128 && bytes.is_ascii() {
+            let mut buf = [0u8; 128];
+            for (i, &b) in bytes.iter().enumerate() {
+                buf[i] = b.to_ascii_uppercase();
+            }
+            let upper = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+            if upper != name {
+                return self.name_index.get(upper, &self.funcs);
+            }
+            return None;
+        }
+        let upper = upper_ident(name);
+        if upper != name {
+            self.name_index.get(&upper, &self.funcs)
+        } else {
+            None
+        }
     }
     #[inline]
     fn func(&self, id: FnId) -> &FuncMeta {
@@ -4221,67 +4299,62 @@ impl ProgramBuilder {
     }
 
     pub fn finish(self) -> Result<FlatImage, String> {
-        let mut tables = self.tables.clone();
+        // 直接移动共享表，不再 clone 13 万 FuncMeta / 形参表 / 全量语句表（旧实现首行
+        // `self.tables.clone()` 在启动期复制整个镜像元数据）。
+        let ProgramBuilder { mut tables, .. } = self;
         if tables.ops.len() != tables.sites.len() {
             return Err(err("ops/sites length mismatch"));
         }
         if tables.ops.len() > u32::MAX as usize {
             return Err(err("too many statements"));
         }
-        if self.wait_specs.len() > tables.ops.len() {
+        if tables.wait_specs.len() > tables.ops.len() {
             return Err(err("wait spec pc out of range"));
         }
-        // 后续 finish 验证仍借用 self.pieces / self.funcs 等字段；此处不能提前移出 self.wait_specs。
-        let mut wait_specs = self.wait_specs.clone();
-        wait_specs.resize(tables.ops.len(), None);
-        if self.stmt_pcs.len() > tables.ops.len() {
+        tables.wait_specs.resize(tables.ops.len(), None);
+        if tables.stmt_pcs.len() > tables.ops.len() {
             return Err(err("stmt pc table longer than statements"));
         }
-        let mut stmt_pcs = self.stmt_pcs.clone();
-        stmt_pcs.resize(tables.ops.len(), NO_ERBC_PC);
-        let mut stmt_source_lines = self.stmt_source_lines.clone();
-        stmt_source_lines.resize(tables.ops.len(), None);
-        let mut name_index = HashMap::with_capacity(self.funcs.len());
-        for (i, f) in self.funcs.iter().enumerate() {
+        tables.stmt_pcs.resize(tables.ops.len(), NO_ERBC_PC);
+        tables.stmt_source_lines.resize(tables.ops.len(), None);
+        for f in tables.funcs.iter() {
             // 只拒声明原名完全相同的条目；大小写变体是不同 canonical 名，
             // 精确匹配优先、upper fallback 另行处理（与 Kotlin/IR 同口径）。
-            if name_index.insert(f.name.clone(), i as FnId).is_some() {
-                return Err(err("duplicate function name"));
-            }
             validate_func(f, tables.ops.len() as u32)?;
         }
+        let name_index = FuncNameIndex::build(&tables.funcs).map_err(err)?;
         for (i, site) in tables.sites.iter().enumerate() {
             validate_site(
                 site,
                 &tables.exprs,
                 &tables.forms,
-                self.funcs.len() as u32,
+                tables.funcs.len() as u32,
                 i,
                 tables.ops.len(),
-                &self.for_recs,
-                &self.switch_cases,
-                self.set_array_recs.len(),
-                self.varset_recs.len(),
-                self.split_recs.len(),
-                &self.w21l4_args,
-                &self.w21l4_num_dst,
-                self.call_arg_specs.len(),
+                &tables.for_recs,
+                &tables.switch_cases,
+                tables.set_array_recs.len(),
+                tables.varset_recs.len(),
+                tables.split_recs.len(),
+                &tables.w21l4_args,
+                &tables.w21l4_num_dst,
+                tables.call_arg_specs.len(),
                 tables.savevar_names.len(),
             )?;
         }
-        validate_set_arrays(&self.set_array_recs, &self.set_array_vals, tables.exprs.len())?;
+        validate_set_arrays(&tables.set_array_recs, &tables.set_array_vals, tables.exprs.len())?;
         validate_param_tables(
-            &self.funcs,
+            &tables.funcs,
             &tables.func_params,
-            &self.call_arg_specs,
+            &tables.call_arg_specs,
             tables.exprs.len(),
             &tables.sites,
-            self.globals_int,
-            self.globals_str,
+            tables.globals_int,
+            tables.globals_str,
         )?;
         validate_m3a(
-            &self.for_recs,
-            &self.switch_cases,
+            &tables.for_recs,
+            &tables.switch_cases,
             tables.exprs.len(),
             tables.strings.len(),
             tables.ops.len(),
@@ -4289,10 +4362,10 @@ impl ProgramBuilder {
         validate_m3b(&tables.sites, tables.exprs.len(), tables.forms.len(), tables.ops.len())?;
         validate_forms(&tables.forms, &tables.pieces, &tables.expr_pool, &tables.exprs, &tables.strings)?;
         validate_calls(&tables.call_exprs, &tables.call_args, tables.exprs.len(), tables.strings.len())?;
-        validate_form_exprs(&tables.exprs, &self.form_expr_pieces, tables.exprs.len(), tables.strings.len())?;
-        validate_dyn_vars(&self.dyn_vars, &self.dyn_var_args, &self.dyn_var_dims, tables.exprs.len())?;
-        validate_varsets(&self.varset_recs, tables.exprs.len(), tables.strings.len())?;
-        for (&pc, groups) in &self.data_sections {
+        validate_form_exprs(&tables.exprs, &tables.form_expr_pieces, tables.exprs.len(), tables.strings.len())?;
+        validate_dyn_vars(&tables.dyn_vars, &tables.dyn_var_args, &tables.dyn_var_dims, tables.exprs.len())?;
+        validate_varsets(&tables.varset_recs, tables.exprs.len(), tables.strings.len())?;
+        for (&pc, groups) in &tables.data_sections {
             if pc as usize >= tables.ops.len() {
                 return Err(err("data section consumer pc out of range"));
             }
@@ -4339,22 +4412,22 @@ impl ProgramBuilder {
             }
         }
         for &(idx, _) in &tables.global_int_init {
-            if idx >= self.globals_int {
+            if idx >= tables.globals_int {
                 return Err(err("global int init index out of range"));
             }
         }
         for (idx, _) in &tables.global_str_init {
-            if *idx >= self.globals_str {
+            if *idx >= tables.globals_str {
                 return Err(err("global str init index out of range"));
             }
         }
         for &(idx, _) in &tables.global_real_init {
-            if idx >= self.globals_real {
+            if idx >= tables.globals_real {
                 return Err(err("global real init index out of range"));
             }
         }
         for &(fn_id, slot, _) in &tables.func_local_int_init {
-            let f = self
+            let f = tables
                 .funcs
                 .get(fn_id as usize)
                 .ok_or_else(|| err("local int init function out of range"))?;
@@ -4363,7 +4436,7 @@ impl ProgramBuilder {
             }
         }
         for &(fn_id, slot, sid) in &tables.func_local_str_init {
-            let f = self
+            let f = tables
                 .funcs
                 .get(fn_id as usize)
                 .ok_or_else(|| err("local str init function out of range"))?;
@@ -4374,15 +4447,11 @@ impl ProgramBuilder {
                 return Err(err("local str init string out of range"));
             }
         }
-        for r in &self.split_recs {
+        for r in &tables.split_recs {
             if (r.target as usize) >= tables.exprs.len() || (r.split as usize) >= tables.exprs.len() {
                 return Err(err("split rec expr out of range"));
             }
         }
-        // 所有剩余表已经在共享 tables 中；只把校验时补齐到语句数的三条平行数组写回。
-        tables.wait_specs = wait_specs;
-        tables.stmt_pcs = stmt_pcs;
-        tables.stmt_source_lines = stmt_source_lines;
         Ok(FlatImage { name_index, tables })
     }
 
@@ -6470,7 +6539,6 @@ mod source_regression_tests {
 
         img.rollback(&cp);
         assert_eq!(img, before, "rollback must restore every mutable table");
-        assert_eq!(img.name_index.len(), 1, "name index must stay consistent after funcs restoration");
     }
 
     #[test]

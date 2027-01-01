@@ -24,54 +24,62 @@ use rusera_vm_ir::program::{ArgBody, ExprNode, Program, Stmt, StmtBody};
 
 use crate::FunctionLookup;
 
-/// fi -> 该函数体引用到的变量名（大写）。
+/// fi -> 该函数体引用到的变量名（大写）。只扫描真正需要的函数（少量旧侧车/REF 归属）。
+#[derive(Default)]
 pub(crate) struct BodyRefIndex {
-    names: Vec<HashSet<String>>,
+    names: HashMap<usize, HashSet<String>>,
     /// fi -> 函数体内经 `REF X = Y` 显式绑定的 REF 变量名（大写）。
-    bound_refs: Vec<HashSet<String>>,
+    bound_refs: HashMap<usize, HashSet<String>>,
 }
 
 impl BodyRefIndex {
-    /// 扫描全部函数体（段 3 语句池），建「函数 → 引用变量名集合」索引。
-    /// 段 3 语句指令（op 29..=197）的 `a` 是语句池下标（`program.rs:66-68`）。
+    /// 仅扫描 `needed_fis` 指定的函数体（段 3 语句池），建「函数 → 引用变量名集合」索引。
     pub(crate) fn build_with(
         prog: &Program<'_>,
         mapped: Option<&rusera_vm_ir::MappedStmtPool>,
+        needed_fis: &[usize],
     ) -> Result<Self, String> {
         let func_count = prog.functions.len();
-        let mut names = vec![HashSet::new(); func_count];
-        let mut bound_refs = vec![HashSet::new(); func_count];
+        let mut names: HashMap<usize, HashSet<String>> = HashMap::with_capacity(needed_fis.len());
+        let mut bound_refs: HashMap<usize, HashSet<String>> =
+            HashMap::with_capacity(needed_fis.len());
         let Some(pool) = prog.stmts.as_ref() else {
             return Ok(Self { names, bound_refs });
         };
         let code_len = prog.code.len() as u32;
         let entries: Vec<u32> = prog.functions.iter().map(|f| f.entry_pc as u32).collect();
         let ends = crate::compute_function_ends(&entries, code_len);
-        // [W24-L3] 按函数下标分块并行：每个 fi 的扫描只写自己的 names[fi]/bound_refs[fi]，
-        // 与其它 worker 无共享可变状态；`collect_stmt` 纯读不可变池、无错误路径，故结果与
-        // 旧串行逐字一致（HashSet 仅按 contains 查询，最终 Vec 按 fi 归位，调度顺序不影响）。
-        // worker 数封顶 8：本机共享磁盘/CPU 且多 lane 并发，避免过度订阅；小函数数时退化为 1。
+        let mut targets: Vec<usize> = needed_fis
+            .iter()
+            .copied()
+            .filter(|&fi| fi < func_count)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return Ok(Self { names, bound_refs });
+        }
         let workers = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(4)
             .min(8)
             .max(1)
-            .min(func_count.max(1));
-        let chunk = (func_count + workers - 1) / workers;
+            .min(targets.len());
+        let chunk = (targets.len() + workers - 1) / workers;
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(workers);
             for c in 0..workers {
                 let lo = c * chunk;
-                let hi = (lo + chunk).min(func_count);
+                let hi = (lo + chunk).min(targets.len());
                 if lo >= hi {
                     continue;
                 }
-                let (entries, ends, prog, pool) = (&entries, &ends, prog, pool);
+                let (targets, entries, ends, prog, pool) = (&targets, &entries, &ends, prog, pool);
                 handles.push(scope.spawn(
                     move || -> Result<Vec<(usize, HashSet<String>, HashSet<String>)>, String> {
                         let mut out: Vec<(usize, HashSet<String>, HashSet<String>)> =
                             Vec::with_capacity(hi - lo);
-                        for fi in lo..hi {
+                        for &fi in &targets[lo..hi] {
                             let mut set = HashSet::new();
                             let mut bound = HashSet::new();
                             let ep = entries[fi];
@@ -105,8 +113,12 @@ impl BodyRefIndex {
                     .join()
                     .map_err(|e| format!("body-ref worker panicked: {e:?}"))??;
                 for (fi, set, bound) in part {
-                    names[fi] = set;
-                    bound_refs[fi] = bound;
+                    if !set.is_empty() {
+                        names.insert(fi, set);
+                    }
+                    if !bound.is_empty() {
+                        bound_refs.insert(fi, bound);
+                    }
                 }
             }
             Ok(())
@@ -116,14 +128,14 @@ impl BodyRefIndex {
 
     pub(crate) fn references(&self, fi: usize, name: &str) -> bool {
         self.names
-            .get(fi)
+            .get(&fi)
             .is_some_and(|s| s.contains(&name.to_ascii_uppercase()))
     }
 
     /// 该函数体内是否存在 `REF <name> = <src>` 显式绑定语句（ArgBody::Ref）。
     pub(crate) fn is_ref_bound(&self, fi: usize, name: &str) -> bool {
         self.bound_refs
-            .get(fi)
+            .get(&fi)
             .is_some_and(|s| s.contains(&name.to_ascii_uppercase()))
     }
 }
@@ -142,16 +154,14 @@ pub(crate) fn resolve_private_owner(
     key: &str,
     name: &str,
 ) -> Option<usize> {
-    let Some(cand_mis) = lookup.by_query.get(key) else {
-        return lookup.resolve(prog, key);
-    };
-    if cand_mis.is_empty() {
+    let cands = lookup.candidates(key);
+    if cands.is_empty() {
         return lookup.resolve(prog, key);
     }
     // meta 候选 → prog 函数下标（index 直映 + `#def_index` 后缀匹配，与 resolve 第一遍同口径）。
-    let mut prog_fis: Vec<(usize, bool)> = Vec::with_capacity(cand_mis.len());
-    for &mi in cand_mis {
-        let fm = &lookup.meta.functions[mi];
+    let mut prog_fis: Vec<(usize, bool)> = Vec::with_capacity(cands.len());
+    for &(_, mi) in cands {
+        let fm = &lookup.meta.functions[mi as usize];
         let idx = fm.index as usize;
         if idx < prog.functions.len()
             && FunctionLookup::prog_name_matches_meta(&prog.functions[idx].name, fm)
@@ -176,20 +186,55 @@ pub(crate) fn resolve_private_owner(
 /// 不读函数体引用、不按基名挑首个候选。重复 `def_index` 记为 `Err(())`，消费时 fail-closed。
 /// 旧侧车（无 owner）不经过本索引，仍用 [`resolve_private_owner`] 的兼容路径。
 pub(crate) struct OwnerDefIndex {
-    by_def: HashMap<u32, Result<usize, ()>>,
+    /// 稀疏 `def_index` 通常连续：密集表 `0=缺省 / u32::MAX=重复 / 其余=mi+1` 只占约 0.5MB，
+    /// 免去 13 万次 HashMap 桶分配；超界异常侧车才退回稀疏 HashMap。
+    dense: Vec<u32>,
+    sparse: Option<HashMap<u32, Result<usize, ()>>>,
 }
 
 impl OwnerDefIndex {
     pub(crate) fn new(meta: &rusera_vm_ir::BootMeta) -> Self {
-        let mut by_def: HashMap<u32, Result<usize, ()>> =
-            HashMap::with_capacity(meta.functions.len());
-        for (mi, fm) in meta.functions.iter().enumerate() {
-            by_def
-                .entry(fm.def_index)
-                .and_modify(|slot| *slot = Err(()))
-                .or_insert(Ok(mi));
+        let max_def = meta.functions.iter().map(|f| f.def_index).max().unwrap_or(0);
+        let dense_limit = (meta.functions.len() as u64 * 8).max(4096);
+        if (max_def as u64) < dense_limit {
+            let mut dense = vec![0u32; max_def as usize + 1];
+            for (mi, fm) in meta.functions.iter().enumerate() {
+                let slot = &mut dense[fm.def_index as usize];
+                if *slot == 0 {
+                    *slot = mi as u32 + 1;
+                } else {
+                    *slot = u32::MAX;
+                }
+            }
+            Self { dense, sparse: None }
+        } else {
+            let mut by_def: HashMap<u32, Result<usize, ()>> =
+                HashMap::with_capacity(meta.functions.len());
+            for (mi, fm) in meta.functions.iter().enumerate() {
+                by_def
+                    .entry(fm.def_index)
+                    .and_modify(|slot| *slot = Err(()))
+                    .or_insert(Ok(mi));
+            }
+            Self { dense: Vec::new(), sparse: Some(by_def) }
         }
-        Self { by_def }
+    }
+
+    #[inline]
+    fn lookup(&self, def_index: u32) -> Result<Option<usize>, ()> {
+        if let Some(sparse) = &self.sparse {
+            return match sparse.get(&def_index) {
+                Some(Ok(mi)) => Ok(Some(*mi)),
+                Some(Err(())) => Err(()),
+                None => Ok(None),
+            };
+        }
+        match self.dense.get(def_index as usize).copied() {
+            Some(0) => Ok(None),
+            Some(u32::MAX) => Err(()),
+            Some(v) => Ok(Some((v - 1) as usize)),
+            None => Ok(None),
+        }
     }
 
     /// 权威归属：`dim.owner_def_index` 必须是 `functions` 中唯一的 `def_index`，
@@ -202,15 +247,15 @@ impl OwnerDefIndex {
         dim: &PrivateDim,
         owner_def_index: u32,
     ) -> Result<Option<usize>, String> {
-        let mi = match self.by_def.get(&owner_def_index) {
-            Some(Ok(mi)) => *mi,
-            Some(Err(())) => {
+        let mi = match self.lookup(owner_def_index) {
+            Ok(Some(mi)) => mi,
+            Err(()) => {
                 return Err(format!(
                     "private-dim `{}` 的 ownerDefIndex={} 在 functions 中不唯一",
                     dim.name, owner_def_index
                 ))
             }
-            None => {
+            Ok(None) => {
                 return Err(format!(
                     "private-dim `{}` 的 ownerDefIndex={} 不在 functions 中",
                     dim.name, owner_def_index
@@ -287,9 +332,15 @@ mod tests {
         BodyRefIndex {
             names: names
                 .into_iter()
-                .map(|v| v.into_iter().map(|s| s.to_ascii_uppercase()).collect())
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        i,
+                        v.into_iter().map(|s| s.to_ascii_uppercase()).collect(),
+                    )
+                })
                 .collect(),
-            bound_refs: vec![HashSet::new(); 0],
+            bound_refs: HashMap::new(),
         }
     }
 

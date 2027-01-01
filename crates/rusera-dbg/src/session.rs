@@ -106,6 +106,20 @@ struct ShadowFrame {
     op: u8,
 }
 
+/// 紧凑 trace 环记录：只存标量与 owner 下标，不在每条 op 上做 `Arc<str>` 原子克隆。
+#[derive(Clone, Copy)]
+struct TraceRecord {
+    seq: u64,
+    pc: u32,
+    op: u8,
+    owner: i32,
+    depth: u32,
+    hit_breakpoint: bool,
+}
+
+/// 连续执行批大小：无断点可停时一次推进多条 op，避免每条 op 一次 `step_ext` 调用。
+const CONTINUE_STEP_BATCH: u64 = 65_536;
+
 /// 函数静态展示信息；每条事件只克隆 `Arc`，不再为 key/name/file 分配堆内存。
 struct TraceOwner {
     fid: i64,
@@ -121,7 +135,7 @@ pub struct DebugSession {
     /// pc -> functions[] 下标；-1 表示不属于任何已登记函数。
     owner: Vec<i32>,
     trace_owners: Vec<TraceOwner>,
-    ring: VecDeque<TraceEvent>,
+    ring: VecDeque<TraceRecord>,
     ring_cap: usize,
     dropped: u64,
     seq: u64,
@@ -130,6 +144,8 @@ pub struct DebugSession {
     breakpoints_pc: BTreeSet<u32>,
     finished: bool,
     started_at: Instant,
+    /// 复用的取指事件搬运缓冲，避免每步 drain 分配新 Vec。
+    op_scratch: Vec<OpEvent>,
 }
 
 impl DebugSession {
@@ -176,6 +192,7 @@ impl DebugSession {
             breakpoints_pc: BTreeSet::new(),
             finished: false,
             started_at: Instant::now(),
+            op_scratch: Vec::new(),
         })
     }
 
@@ -187,27 +204,16 @@ impl DebugSession {
     /// 开始一次顶层调用（不执行）。失败时返回错误文本。
     pub fn begin(&mut self, name: &str, args: &[Value], now_ms: u64) -> Result<(), String> {
         self.reset_runtime();
-        // 先在未经 TracingImage 包装的映像上解析 fid，避免污染 resolve 观测队列。
-        let fid = self
-            .kernel
-            .image()
-            .inner()
-            .0
-            .resolve_function(name)
-            .map(|f| f as i64)
-            .unwrap_or(-1);
+        // 先在未经 TracingImage 包装的映像上解析一次 fid，复用给 entry 与影子栈，避免重复解析。
+        let shared = self.kernel.image().inner().shared().clone();
+        let resolved = shared.resolve_function(name);
+        let fid = resolved.map(|f| f as i64).unwrap_or(-1);
+        let entry_pc = resolved
+            .map(|f| FlatStmtSource::func(&*shared, f).entry)
+            .unwrap_or(0);
         self.kernel
             .begin_call(name, args, now_ms)
             .map_err(|e| format!("{e:?}"))?;
-        let entry_pc = if fid >= 0 {
-            FlatStmtSource::func(
-                &*self.kernel.image().inner().0,
-                self.kernel.image().inner().0.resolve_function(name).unwrap_or(0),
-            )
-            .entry
-        } else {
-            0
-        };
         self.shadow.clear();
         self.shadow.push(ShadowFrame {
             fid,
@@ -217,7 +223,10 @@ impl DebugSession {
         self.prev_op = None;
         self.finished = false;
         // 丢弃 begin_call 之前的残留观测。
-        let _ = self.kernel.image().take_ops();
+        let mut scratch = std::mem::take(&mut self.op_scratch);
+        self.kernel.image().take_ops_into(&mut scratch);
+        scratch.clear();
+        self.op_scratch = scratch;
         Ok(())
     }
 
@@ -230,7 +239,10 @@ impl DebugSession {
         self.shadow.clear();
         self.prev_op = None;
         self.finished = false;
-        let _ = self.kernel.image().take_ops();
+        let mut scratch = std::mem::take(&mut self.op_scratch);
+        self.kernel.image().take_ops_into(&mut scratch);
+        scratch.clear();
+        self.op_scratch = scratch;
         self.started_at = Instant::now();
     }
 
@@ -264,47 +276,36 @@ impl DebugSession {
         self.breakpoints_pc.contains(&pc)
     }
 
-    /// 处理一条 OpEvent：更新影子栈、打 trace 事件、入环、判定断点。
-    fn ingest(&mut self, ev: OpEvent, hit: &mut bool) -> TraceEvent {
+    /// 处理一条 OpEvent：更新影子栈、入紧凑环、判定断点；返回紧凑记录，不在此克隆 Arc 字符串。
+    fn ingest_record(&mut self, ev: OpEvent, hit: &mut bool) -> TraceRecord {
         let owner = self
             .owner
             .get(ev.pc as usize)
             .copied()
             .unwrap_or(-1);
-        let trace = if owner >= 0 {
-            self.trace_owners.get(owner as usize)
+        let fid = if owner >= 0 {
+            self.trace_owners
+                .get(owner as usize)
+                .map(|x| x.fid)
+                .unwrap_or(-1)
         } else {
-            None
-        };
-        let fid = trace.map(|x| x.fid).unwrap_or(-1);
-        let (fn_key, fn_name, file, line) = match trace {
-            Some(x) => (x.key.clone(), x.name.clone(), x.file.clone(), x.line),
-            None => (
-                Arc::from(""),
-                Arc::from(format!("<pc:{}>", ev.pc)),
-                Arc::from("-"),
-                -1,
-            ),
+            -1
         };
 
         update_shadow_stack(&mut self.shadow, self.prev_op, fid, ev.pc, ev.op);
         self.prev_op = Some(ev.op);
 
-        let depth = self.shadow.len();
+        let depth = self.shadow.len() as u32;
         let hit_bp = self.at_breakpoint(ev.pc);
         if hit_bp {
             *hit = true;
         }
         self.seq += 1;
-        let te = TraceEvent {
+        let te = TraceRecord {
             seq: self.seq,
             pc: ev.pc,
             op: ev.op,
-            fid,
-            fn_key,
-            fn_name,
-            file,
-            line,
+            owner,
             depth,
             hit_breakpoint: hit_bp,
         };
@@ -312,11 +313,65 @@ impl DebugSession {
             self.ring.pop_front();
             self.dropped += 1;
         }
-        self.ring.push_back(te.clone());
+        self.ring.push_back(te);
         te
     }
 
-    /// 推进一步（执行一条 op），返回这一步（可能含表达式内子调用的多条子事件）的事件。
+    /// 将紧凑环记录按需展开成公开 `TraceEvent`（仅 `trace()`/收集模式才做）。
+    fn materialize(&self, rec: TraceRecord) -> TraceEvent {
+        if rec.owner >= 0 {
+            if let Some(x) = self.trace_owners.get(rec.owner as usize) {
+                return TraceEvent {
+                    seq: rec.seq,
+                    pc: rec.pc,
+                    op: rec.op,
+                    fid: x.fid,
+                    fn_key: x.key.clone(),
+                    fn_name: x.name.clone(),
+                    file: x.file.clone(),
+                    line: x.line,
+                    depth: rec.depth as usize,
+                    hit_breakpoint: rec.hit_breakpoint,
+                };
+            }
+        }
+        TraceEvent {
+            seq: rec.seq,
+            pc: rec.pc,
+            op: rec.op,
+            fid: -1,
+            fn_key: Arc::from(""),
+            fn_name: Arc::from(format!("<pc:{}>", rec.pc)),
+            file: Arc::from("-"),
+            line: -1,
+            depth: rec.depth as usize,
+            hit_breakpoint: rec.hit_breakpoint,
+        }
+    }
+
+    /// 把内核取指队列搬进本会话；`out` 为 Some 时才展开 `TraceEvent`（旧 API 收集模式）。
+    fn drain_events_into(&mut self, hit: &mut bool, out: Option<&mut Vec<TraceEvent>>) {
+        let mut ops = std::mem::take(&mut self.op_scratch);
+        self.kernel.image().take_ops_into(&mut ops);
+        let mut out = out;
+        for &ev in &ops {
+            let rec = self.ingest_record(ev, hit);
+            if let Some(v) = out.as_deref_mut() {
+                let te = self.materialize(rec);
+                v.push(te);
+            }
+        }
+        ops.clear();
+        self.op_scratch = ops;
+    }
+
+    fn drain_events(&mut self, hit: &mut bool) -> Vec<TraceEvent> {
+        let mut out = Vec::new();
+        self.drain_events_into(hit, Some(&mut out));
+        out
+    }
+
+    /// 单步执行一条 op；返回的事件按旧 API 展开，供 `step`/交互调试使用。
     pub fn single_step(&mut self, now_ms: u64) -> Result<RunReport, String> {
         if self.finished {
             return Ok(RunReport {
@@ -406,15 +461,6 @@ impl DebugSession {
         })
     }
 
-    fn drain_events(&mut self, hit: &mut bool) -> Vec<TraceEvent> {
-        let ops = self.kernel.image().take_ops();
-        let mut out = Vec::with_capacity(ops.len());
-        for ev in ops {
-            out.push(self.ingest(ev, hit));
-        }
-        out
-    }
-
     fn on_terminal(&mut self) {
         self.finished = true;
         self.shadow.clear();
@@ -429,6 +475,27 @@ impl DebugSession {
         now_ms: u64,
         stop_on_breakpoint: bool,
     ) -> RunReport {
+        self.continue_run_impl(max_steps, now_ms, stop_on_breakpoint, true)
+    }
+
+    /// 同 [`Self::continue_run`]，但不在 `RunReport.events` 中展开全部事件（只保留 trace 环）。
+    /// 供 `call` / `trace` 等只消费环或终态摘要的调用方使用，避免每 op 重复构造与克隆 `TraceEvent`。
+    pub fn continue_run_silent(
+        &mut self,
+        max_steps: u64,
+        now_ms: u64,
+        stop_on_breakpoint: bool,
+    ) -> RunReport {
+        self.continue_run_impl(max_steps, now_ms, stop_on_breakpoint, false)
+    }
+
+    fn continue_run_impl(
+        &mut self,
+        max_steps: u64,
+        now_ms: u64,
+        stop_on_breakpoint: bool,
+        collect_events: bool,
+    ) -> RunReport {
         let mut all = Vec::new();
         let mut total_exec: u64 = 0;
         if self.finished {
@@ -440,15 +507,24 @@ impl DebugSession {
             };
         }
         let mut remaining = max_steps;
+        // 没有可命中的断点时不需要逐 op 步进：按批执行，大幅减少 step_ext/borrow 次数；
+        // 有断点且要求断点停靠时仍逐 op，保证停在命中 op 执行之后。
+        let batch_ok = !stop_on_breakpoint || self.breakpoints_pc.is_empty();
         while remaining > 0 {
-            remaining -= 1;
-            // 预算 1，保证每次只执行一条 op。
+            let budget = if batch_ok {
+                remaining.min(CONTINUE_STEP_BATCH)
+            } else {
+                1
+            };
+            remaining -= budget;
             let mut hit = false;
-            let yield_now = match self.kernel.step_ext(1, now_ms) {
+            let yield_now = match self.kernel.step_ext(budget, now_ms) {
                 Ok(y) => y,
                 Err(e) => {
-                    let evs = self.drain_events(&mut hit);
-                    all.extend(evs);
+                    self.drain_events_into(
+                        &mut hit,
+                        if collect_events { Some(&mut all) } else { None },
+                    );
                     self.finished = true;
                     return RunReport {
                         events: all,
@@ -479,8 +555,10 @@ impl DebugSession {
                     stop = Some(StopReason::AwaitingTime { until_ms });
                 }
             }
-            let evs = self.drain_events(&mut hit);
-            all.extend(evs);
+            self.drain_events_into(
+                &mut hit,
+                if collect_events { Some(&mut all) } else { None },
+            );
             if let Some(reason) = stop {
                 let terminal = matches!(
                     reason,
@@ -526,6 +604,11 @@ impl DebugSession {
         self.continue_run(max_steps, now_ms, false)
     }
 
+    /// 同 [`Self::run_no_break`]，不展开 `RunReport.events`（供 call/trace 快路径）。
+    pub fn run_no_break_silent(&mut self, max_steps: u64, now_ms: u64) -> RunReport {
+        self.continue_run_silent(max_steps, now_ms, false)
+    }
+
     /// 当前调用栈（影子帧 + 内核深度对账）。
     pub fn stack(&self) -> Vec<StackFrameInfo> {
         self.shadow
@@ -554,7 +637,10 @@ impl DebugSession {
 
     /// trace 环内容（最旧→最新）。
     pub fn trace(&self) -> Vec<TraceEvent> {
-        self.ring.iter().cloned().collect()
+        self.ring
+            .iter()
+            .map(|rec| self.materialize(*rec))
+            .collect()
     }
 
     pub fn trace_dropped(&self) -> u64 {

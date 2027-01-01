@@ -803,7 +803,6 @@ fn apply_one(
         detail: e.detail,
     })?;
     let target_count = product_for_key(&def_dims, &key)?;
-    let mut indices = Vec::with_capacity(def_dims.len() + usize::from(pos.is_some()));
     let entry_error = |detail: String| BridgeError::Entry {
         key: key.clone(),
         offset: 0,
@@ -820,13 +819,19 @@ fn apply_one(
                 return Ok(());
             }
             let projection = shape_projection(&dims, &def_dims, data.len()).map_err(entry_error)?;
-            for flat in 0..target_count {
-                let value = match &projection {
-                    None => data[flat],
-                    Some(map) => map[flat].map(|source| data[source]).unwrap_or(0),
-                };
-                fill_indices(pos, &def_dims, flat, &mut indices);
-                store.write_int_def(id, &indices, value).map_err(store_error)?;
+            match projection {
+                None => store
+                    .write_int_def_all(id, pos, &data)
+                    .map_err(store_error)?,
+                Some(map) => {
+                    let mut values = Vec::with_capacity(target_count);
+                    for &source in &map {
+                        values.push(source.map(|i| data[i]).unwrap_or(0));
+                    }
+                    store
+                        .write_int_def_all(id, pos, &values)
+                        .map_err(store_error)?;
+                }
             }
             report.applied += 1;
         }
@@ -836,16 +841,22 @@ fn apply_one(
                 return Ok(());
             }
             let projection = shape_projection(&dims, &def_dims, bits.len()).map_err(entry_error)?;
-            for flat in 0..target_count {
-                let value = match &projection {
-                    None => bits[flat],
-                    Some(map) => map[flat].map(|source| bits[source]).unwrap_or(0),
-                };
-                fill_indices(pos, &def_dims, flat, &mut indices);
-                store
-                    .write_real_def(id, &indices, ErbReal::from_bits(value))
-                    .map_err(store_error)?;
+            let mut values = Vec::with_capacity(target_count);
+            match projection {
+                None => {
+                    for &b in &bits {
+                        values.push(f64::from_bits(b));
+                    }
+                }
+                Some(map) => {
+                    for &source in &map {
+                        values.push(source.map(|i| f64::from_bits(bits[i])).unwrap_or(0.0));
+                    }
+                }
             }
+            store
+                .write_real_def_all(id, pos, &values)
+                .map_err(store_error)?;
             report.applied += 1;
         }
         Decoded::Str { dims, data } => {
@@ -855,21 +866,25 @@ fn apply_one(
             }
             let projection = shape_projection(&dims, &def_dims, data.len()).map_err(entry_error)?;
             let empty = ErbStr::empty();
-            for flat in 0..target_count {
-                fill_indices(pos, &def_dims, flat, &mut indices);
-                match &projection {
-                    None => {
-                        let value = ErbStr::from_units(&data[flat]);
-                        store.write_str_def(id, &indices, &value).map_err(store_error)?;
+            let mut values = Vec::with_capacity(target_count);
+            match projection {
+                None => {
+                    for units in &data {
+                        values.push(ErbStr::from_units(units));
                     }
-                    Some(map) => {
-                        let value = map[flat]
-                            .map(|source| ErbStr::from_units(&data[source]))
-                            .unwrap_or_else(|| empty.clone());
-                        store.write_str_def(id, &indices, &value).map_err(store_error)?;
+                }
+                Some(map) => {
+                    for &source in &map {
+                        values.push(match source {
+                            Some(i) => ErbStr::from_units(&data[i]),
+                            None => empty.clone(),
+                        });
                     }
                 }
             }
+            store
+                .write_str_def_all(id, pos, &values)
+                .map_err(store_error)?;
             report.applied += 1;
         }
     }

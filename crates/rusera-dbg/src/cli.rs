@@ -210,18 +210,24 @@ fn status_from_stop(stop: &StopReason) -> StopStatus {
 fn drive_to_end(sess: &mut DebugSession, max_steps: u64) -> StopReason {
     let start = Instant::now();
     let mut steps: u64 = 0;
+    // 分片仅用于刷新 now_ms（等待/看门狗语义保持与逐 op 步进一致）；
+    // 每片内部走无事件收集的批量步进，call/trace 不再为 2000 万 op 构造双份 TraceEvent。
+    const DRIVE_SLICE: u64 = 65_536;
     loop {
         if steps >= max_steps {
             return StopReason::StepLimit;
         }
         let now_ms = start.elapsed().as_millis() as u64;
-        let rep = match sess.single_step(now_ms) {
-            Ok(r) => r,
-            Err(e) => return StopReason::Error(e),
-        };
-        steps += rep.executed.max(1);
+        let slice = (max_steps - steps).min(DRIVE_SLICE);
+        let rep = sess.run_no_break_silent(slice, now_ms);
+        steps = steps.saturating_add(rep.executed);
         match rep.stop {
-            StopReason::StepLimit => continue, // 正常单步完成
+            StopReason::StepLimit => {
+                if rep.executed == 0 && slice > 0 {
+                    return StopReason::StepLimit;
+                }
+                continue;
+            }
             StopReason::Breakpoint => return StopReason::Breakpoint,
             other => return other,
         }

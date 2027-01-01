@@ -253,37 +253,127 @@ impl<S: FlatStmtSource> KernelExec<S> {
             return self.fail(e);
         }
         let shape = self.callee_shape(fn_id)?;
-        let meta = self.image().func(fn_id).clone();
-        let params: Vec<ParamSlot> = self.image().func_params(fn_id).to_vec();
-        let (ints, strs, ignored) = if params.is_empty() {
-            // 无位置形参表的旧镜像才走按类型分桶回退。
-            match self.prepare_args(&meta, &args) {
-                Ok(v) => v,
-                Err(e) => return self.fail(e),
+        let params_len = self.image().func_params(fn_id).len();
+        if params_len == 0 {
+            // 无位置形参表：按类型分桶直写 arena（旧路径会克隆 FuncMeta 并建两份临时 Vec）。
+            let (arg_int, arg_str, int_req, str_req, int_defaults, str_defaults) = {
+                let m = self.image().func(fn_id);
+                (
+                    m.arg_int,
+                    m.arg_str,
+                    m.int_required,
+                    m.str_required,
+                    m.int_defaults.clone(),
+                    m.str_defaults.clone(),
+                )
+            };
+            let mut have_int = 0u32;
+            let mut have_str = 0u32;
+            let mut ignored = 0u64;
+            for a in &args {
+                match a {
+                    Value::Int(_) => {
+                        if have_int < arg_int {
+                            have_int += 1;
+                        } else {
+                            ignored += 1;
+                        }
+                    }
+                    Value::Str(_) => {
+                        if have_str < arg_str {
+                            have_str += 1;
+                        } else {
+                            ignored += 1;
+                        }
+                    }
+                    Value::Real(_) => {
+                        let e = self.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "real args unsupported in M0",
+                        );
+                        return self.fail(e);
+                    }
+                }
             }
-        } else {
-            // 有形参表时只初始化桶，随后按位 prepare/apply 一次写入；不再先按类型
-            // 分桶又按位覆写（会重复计 extra_args_ignored / 重复字符串记账）。
-            (
-                vec![0; shape.arg_int as usize],
-                vec![ErbStr::empty(); shape.arg_str as usize],
-                args.len().saturating_sub(params.len()) as u64,
-            )
-        };
+            if have_int < int_req || have_str < str_req {
+                let e = self.exec_error(ExecErrorKind::ArgumentCount, "too few arguments");
+                return self.fail(e);
+            }
+            // 字符串缺省值先建好并过预算，全部校验通过后才触碰 arena。
+            let mut def_strs: Vec<ErbStr> = Vec::new();
+            if have_str < arg_str {
+                def_strs.reserve((arg_str - have_str) as usize);
+                for i in have_str..arg_str {
+                    let sid = if i >= str_req {
+                        str_defaults.get((i - str_req) as usize).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let s = if sid < self.image().string_count() {
+                        let units = self.image().string(sid).to_vec();
+                        ErbStr::from_units(&units)
+                    } else {
+                        ErbStr::empty()
+                    };
+                    if let Err(e) = self.charge_string(&s) {
+                        return self.fail(e);
+                    }
+                    def_strs.push(s);
+                }
+            }
+            self.counters.extra_args_ignored += ignored;
+            let arena = self.alloc_callee_arenas(fn_id, &shape)?;
+            let ai_base = arena.arg_int_base as usize;
+            let as_base = arena.arg_str_base as usize;
+            self.args_int.resize(ai_base + arg_int as usize, 0);
+            self.args_str.resize(as_base + arg_str as usize, ErbStr::empty());
+            let mut ii = ai_base;
+            let mut si = as_base;
+            for a in args {
+                match a {
+                    Value::Int(v) => {
+                        self.args_int[ii] = v;
+                        ii += 1;
+                    }
+                    Value::Str(s) => {
+                        self.args_str[si] = s;
+                        si += 1;
+                    }
+                    Value::Real(_) => {}
+                }
+            }
+            for i in have_int..arg_int {
+                let d = if i >= int_req {
+                    int_defaults.get((i - int_req) as usize).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.args_int[ai_base + i as usize] = d;
+            }
+            for (j, s) in def_strs.into_iter().enumerate() {
+                self.args_str[as_base + have_str as usize + j] = s;
+            }
+            self.push_callee_frame(fn_id, &shape, arena, dst, false);
+            self.note_callee_pushed();
+            return Ok(());
+        }
+        // 有形参表：只初始化整型/字符串桶，随后按位 prepare/apply 一次写入。
+        let ignored = args.len().saturating_sub(params_len) as u64;
         self.counters.extra_args_ignored += ignored;
         let arena = self.alloc_callee_arenas(fn_id, &shape)?;
-        self.args_int.extend_from_slice(&ints);
-        self.args_str.extend(strs);
+        self.args_int
+            .resize(self.args_int.len() + shape.arg_int as usize, 0);
+        self.args_str
+            .resize(self.args_str.len() + shape.arg_str as usize, ErbStr::empty());
         // 先压帧再落形参：后续 prepare/apply 的任一失败都走 `self.fail`，此时
         // `release_frames()` 必须能看到本帧的 `charged_vars` 才能回收预算与 arena。
-        // （旧顺序在绑定失败时尚未压帧，每次错误净泄漏 8×(local+arg+float) 字节。）
         self.push_callee_frame(fn_id, &shape, arena, dst, false);
         // 与 `push_callee_typed` 共用「目标校验/类型转换（prepare_value_param）+
         // 落槽（apply_bound_param）」；按值通路只处理实际传入位，未传位保持桶初值且
-        // 不触碰 Global/Sys（等价于旧 bind_private_param 的逐位跳过）。未声明形参表时
-        // 退化为 `prepare_args` 的按位参数桶填充。
-        for (i, p) in params.iter().enumerate() {
+        // 不触碰 Global/Sys（等价于旧 bind_private_param 的逐位跳过）。
+        for i in 0..params_len {
             let Some(bound) = args.get(i) else { continue };
+            let p = self.image().func_params(fn_id)[i];
             let binding = ArgBinding::Value(bound.clone());
             let prepared = self.prepare_value_param(
                 p.target,

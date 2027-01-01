@@ -1179,13 +1179,8 @@ impl<'a, 'b, B: LowerSink> Lower<'a, 'b, B> {
                     let vr = self.temp_int(slot, pc)?;
                     return Ok(self.emit.b.var_expr(vr));
                 }
-                // 规范 ERB 函数名为大写：先零分配精确查，只有非规范大小写才生成大写键回退。
-                let fi = self
-                    .plan
-                    .func_by_upper
-                    .get(name.as_str())
-                    .or_else(|| self.plan.func_by_upper.get(&name.to_ascii_uppercase()))
-                    .copied();
+                // 规范 ERB 函数名为大写：紧凑索引内部按大写哈希、大小写不敏感比较，零分配。
+                let fi = self.plan.func_by_upper.get(name.as_str(), self.code.prog);
                 if let Some(fi) = fi {
                     if let Some(reason) = &self.plan.fn_params[fi].unsupported {
                         return unsupported(pc, format!("expression call rejected: {reason}"));

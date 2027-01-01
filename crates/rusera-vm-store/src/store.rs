@@ -2434,6 +2434,171 @@ impl VariableStore {
         self.write_str_core(id, indices, value).map_err(|f| fault(self.def_name(id), f))
     }
 
+    /// 整 def 稠密数组批量覆盖写（存档 apply 热路径）：语义等价于按行优先下标逐元素
+    /// [`Self::write_int_def`]，但只做一次类型/可写/角色位/长度校验，随后整行 `memcpy`。
+    /// `pos`：角色变量传角色位，全局变量传 `None`；`values.len()` 必须等于该 def 的行宽
+    /// （扁平数组元素数，即各维乘积；标量/0 维为 1）。
+    pub fn write_int_def_all(&mut self, id: u32, pos: Option<usize>, values: &[i64]) -> Result<(), StoreFault> {
+        self.write_int_all_core(id, pos, values)
+            .map_err(|f| fault(self.def_name(id), f))
+    }
+
+    /// 浮点 def 稠密数组批量覆盖写（按 IEEE-754 位模式原样写入，同 [`Self::write_real_def`]）。
+    pub fn write_real_def_all(&mut self, id: u32, pos: Option<usize>, values: &[f64]) -> Result<(), StoreFault> {
+        self.write_real_all_core(id, pos, values)
+            .map_err(|f| fault(self.def_name(id), f))
+    }
+
+    /// 字符串 def 稠密数组批量覆盖写（逐值入池后整行写回，同 [`Self::write_str_def`]）。
+    pub fn write_str_def_all(&mut self, id: u32, pos: Option<usize>, values: &[ErbStr]) -> Result<(), StoreFault> {
+        self.write_str_all_core(id, pos, values)
+            .map_err(|f| fault(self.def_name(id), f))
+    }
+
+    fn write_int_all_core(&mut self, id: u32, pos: Option<usize>, values: &[i64]) -> Result<(), F> {
+        let (storage, idx, start) = {
+            let def = self.defs.get(id as usize).ok_or(F::Internal("bad var id"))?;
+            if def.typ != VarType::Int {
+                return Err(F::NotIntWrite { actual: def.typ, user: def.is_user });
+            }
+            if !def.writable {
+                return Err(F::NotWritable);
+            }
+            let is_chara = def.is_chara();
+            let row_len = def.row_len as usize;
+            if values.len() != row_len {
+                return Err(F::Internal("bulk length mismatch"));
+            }
+            let start = if is_chara {
+                let Some(p) = pos else {
+                    return Err(F::Internal("missing character position"));
+                };
+                if p >= self.chara_active as usize {
+                    return Err(F::CharaOor { arg_no: 1, val: p as i64 });
+                }
+                p.checked_mul(row_len).ok_or(F::Internal("int bank overflow"))?
+            } else {
+                if pos.is_some() {
+                    return Err(F::Internal("position for non-chara var"));
+                }
+                0
+            };
+            (def.storage, def.index as usize, start)
+        };
+        let end = start.checked_add(values.len()).ok_or(F::Internal("int bank overflow"))?;
+        let row = match storage {
+            Storage::GInt1 => self.g_int1.get_mut(idx),
+            Storage::GInt2 => self.g_int2.get_mut(idx),
+            Storage::GInt3 => self.g_int3.get_mut(idx),
+            Storage::CInt1 => self.chars.int1.get_mut(idx),
+            Storage::CInt2 => self.chars.int2.get_mut(idx),
+            Storage::CInt0 => self.chars.int0.get_mut(idx),
+            _ => return Err(F::Internal("not an int array")),
+        }
+        .ok_or(F::Internal("int bank out of range"))?;
+        let dest = row.get_mut(start..end).ok_or(F::Internal("int bank out of range"))?;
+        dest.copy_from_slice(values);
+        Ok(())
+    }
+
+    fn write_real_all_core(&mut self, id: u32, pos: Option<usize>, values: &[f64]) -> Result<(), F> {
+        let (storage, idx, start) = {
+            let def = self.defs.get(id as usize).ok_or(F::Internal("bad var id"))?;
+            if def.typ != VarType::Float {
+                return Err(F::NotFloat);
+            }
+            if !def.writable {
+                return Err(F::NotWritable);
+            }
+            let is_chara = def.is_chara();
+            let row_len = def.row_len as usize;
+            if values.len() != row_len {
+                return Err(F::Internal("bulk length mismatch"));
+            }
+            let start = if is_chara {
+                let Some(p) = pos else {
+                    return Err(F::Internal("missing character position"));
+                };
+                if p >= self.chara_active as usize {
+                    return Err(F::CharaOor { arg_no: 1, val: p as i64 });
+                }
+                p.checked_mul(row_len).ok_or(F::Internal("float bank overflow"))?
+            } else {
+                if pos.is_some() {
+                    return Err(F::Internal("position for non-chara var"));
+                }
+                0
+            };
+            (def.storage, def.index as usize, start)
+        };
+        let end = start.checked_add(values.len()).ok_or(F::Internal("float bank overflow"))?;
+        let row = match storage {
+            Storage::Float0 => self.g_float0.get_mut(idx),
+            Storage::Float1 => self.g_float1.get_mut(idx),
+            Storage::Float2 => self.g_float2.get_mut(idx),
+            Storage::Float3 => self.g_float3.get_mut(idx),
+            Storage::CFloat1 => self.chars.float1.get_mut(idx),
+            Storage::CFloat2 => self.chars.float2.get_mut(idx),
+            Storage::CFloat3 => self.chars.float3.get_mut(idx),
+            _ => return Err(F::Internal("not a float array")),
+        }
+        .ok_or(F::Internal("float bank out of range"))?;
+        let dest = row.get_mut(start..end).ok_or(F::Internal("float bank out of range"))?;
+        dest.copy_from_slice(values);
+        Ok(())
+    }
+
+    fn write_str_all_core(&mut self, id: u32, pos: Option<usize>, values: &[ErbStr]) -> Result<(), F> {
+        let (storage, idx, start) = {
+            let def = self.defs.get(id as usize).ok_or(F::Internal("bad var id"))?;
+            if def.typ != VarType::Str {
+                return Err(F::NotStrWrite { actual: def.typ, user: def.is_user });
+            }
+            if !def.writable {
+                return Err(F::NotWritable);
+            }
+            let is_chara = def.is_chara();
+            let row_len = def.row_len as usize;
+            if values.len() != row_len {
+                return Err(F::Internal("bulk length mismatch"));
+            }
+            let start = if is_chara {
+                let Some(p) = pos else {
+                    return Err(F::Internal("missing character position"));
+                };
+                if p >= self.chara_active as usize {
+                    return Err(F::CharaOor { arg_no: 1, val: p as i64 });
+                }
+                p.checked_mul(row_len).ok_or(F::Internal("str bank overflow"))?
+            } else {
+                if pos.is_some() {
+                    return Err(F::Internal("position for non-chara var"));
+                }
+                0
+            };
+            (def.storage, def.index as usize, start)
+        };
+        if !matches!(storage, Storage::GStr1 | Storage::CStr1 | Storage::GStr0 | Storage::CStr0) {
+            return Err(F::Internal("not a writable str array"));
+        }
+        let mut sids = Vec::with_capacity(values.len());
+        for value in values {
+            sids.push(self.intern_value(value)?);
+        }
+        let end = start.checked_add(sids.len()).ok_or(F::Internal("str bank overflow"))?;
+        let row = match storage {
+            Storage::GStr1 => self.g_str1.get_mut(idx),
+            Storage::CStr1 => self.chars.str1.get_mut(idx),
+            Storage::GStr0 => self.g_str0.get_mut(idx),
+            Storage::CStr0 => self.chars.str0.get_mut(idx),
+            _ => return Err(F::Internal("not a writable str array")),
+        }
+        .ok_or(F::Internal("str bank out of range"))?;
+        let dest = row.get_mut(start..end).ok_or(F::Internal("str bank out of range"))?;
+        dest.copy_from_slice(&sids);
+        Ok(())
+    }
+
     // ---------------- FINDCHARA / FINDLASTCHARA 角色变量扫描 ----------------
 
     /// FINDCHARA/FINDLASTCHARA 整型角色变量扫描（C# `VariableEvaluator.cs:1469-1549`

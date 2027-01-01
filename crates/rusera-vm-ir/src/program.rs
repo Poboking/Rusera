@@ -2493,13 +2493,80 @@ where
 
 /// 池内串表按值必须唯一：写侧 preseed 按值去重，重复项会被重导出成不同下标/长度而拒。
 /// 读侧在此提前给同一结论，保证「可解码」与「可逐字节往返」使用同一语言。
-fn ensure_unique_pool_strings<T: AsRef<str>>(strings: &[T], label: &str) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::with_capacity(strings.len());
+fn ensure_unique_pool_strings<T: AsRef<str> + Sync>(strings: &[T], label: &str) -> Result<(), String> {
+    // 200 万条局部串上建 HashSet<&str>（约 70MB 随机写）是启动 CPU 大头。改为：
+    // 并行算 64 位指纹 → 排序查重 → 仅指纹碰撞时回原串做精确比对（碰撞极少）。
+    // 正确性不变（真重复必同指纹，精确比对仍用 Eq）；错误文案保持与原实现逐字一致。
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    #[inline]
+    fn hash_str(s: &str) -> u64 {
+        let bytes = s.as_bytes();
+        let mut h = (bytes.len() as u64).wrapping_mul(K);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut word = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                word |= (b as u64) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        h ^ (s.len() as u64)
+    }
+    let n = strings.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut hashes: Vec<u64> = vec![0; n];
+    let workers = if n >= 4096 {
+        std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (h, s) in hashes.iter_mut().zip(strings.iter()) {
+            *h = hash_str(s.as_ref());
+        }
+    } else {
+        let chunk = (n + workers - 1) / workers;
+        std::thread::scope(|scope| {
+            for (hs, ss) in hashes.chunks_mut(chunk).zip(strings.chunks(chunk)) {
+                scope.spawn(move || {
+                    for (h, s) in hs.iter_mut().zip(ss.iter()) {
+                        *h = hash_str(s.as_ref());
+                    }
+                });
+            }
+        });
+    }
+    let mut sorted = hashes.clone();
+    sorted.sort_unstable();
+    let mut collision_hashes: Vec<u64> = Vec::new();
+    for w in sorted.windows(2) {
+        if w[0] == w[1] && collision_hashes.last() != Some(&w[0]) {
+            collision_hashes.push(w[0]);
+        }
+    }
+    if collision_hashes.is_empty() {
+        return Ok(());
+    }
+    // 罕见路径（真重复或 64 位指纹碰撞）：按原迭代序精确比对，保持「首个重复下标」语义。
+    collision_hashes.sort_unstable();
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (i, s) in strings.iter().enumerate() {
+        let hv = hashes[i];
+        if collision_hashes.binary_search(&hv).is_err() {
+            continue;
+        }
         let s = s.as_ref();
-        if !seen.insert(s) {
+        if seen.contains_key(s) {
             return Err(format!("{label} 局部串池第 {i} 项重复：{s:?}（池序不可往返）"));
         }
+        seen.insert(s, i);
     }
     Ok(())
 }
@@ -2829,9 +2896,207 @@ fn read_expr_node<F: Fn(usize) -> Option<String>>(
     Ok(node)
 }
 
-// ---------------------------------------------------------------------------
-// 段 3 语句池：编码
-// ---------------------------------------------------------------------------
+/// 校验专用节点解析结果：只保留节点表构建/静态下标预扫描需要的元信息，
+/// 不物化 `ExprNode` 也不为任何字符串字段分配 `String`（全池 200 万+ 节点热路径）。
+struct ScannedNode<'a> {
+    int_literal: Option<i64>,
+    var_name: Option<&'a str>,
+    var_indices_len: usize,
+    var_first_index: Option<u32>,
+}
+
+/// 与 [`read_expr_node`] 逐字段同构的「扫描版」：校验所有标签/边界/串下标，并把
+/// `child_indices_into` 会产出的子节点下标（跳过 NONE_REF）写入 `children`。
+fn scan_expr_node<'a>(
+    c: &mut Cur<'a>,
+    strings_len: usize,
+    strs: &[&'a str],
+    children: &mut Vec<u32>,
+) -> Result<ScannedNode<'a>, String> {
+    children.clear();
+    let check_list = |c: &Cur, count: usize, per: usize| -> Result<(), String> {
+        if count > c.rest().len() / per {
+            return Err(format!(
+                "声明条数 {count} 超过剩余 {} 字节（每项至少 {per} 字节）",
+                c.rest().len()
+            ));
+        }
+        Ok(())
+    };
+    let tag = c.take(1)?[0];
+    let s = |idx: u32| -> Result<&'a str, String> {
+        strs.get(idx as usize)
+            .copied()
+            .ok_or_else(|| format!("局部串池下标 {idx} 越界（共 {strings_len} 项）"))
+    };
+    let mut out = ScannedNode {
+        int_literal: None,
+        var_name: None,
+        var_indices_len: 0,
+        var_first_index: None,
+    };
+    match tag {
+        1 => {
+            let value = c.i64()?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            out.int_literal = Some(value);
+        }
+        2 => {
+            let _ = s(c.u32()?)?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        3 => {
+            let _ = c.take(1)?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        4 => {
+            let name = s(c.u32()?)?;
+            let sub_idx = c.u32()? as i32;
+            if sub_idx != NONE {
+                let _ = s(sub_idx as u32)?;
+            }
+            let _ = c.take(1)?;
+            let flags = c.take(1)?[0];
+            if flags & !0x03 != 0 {
+                return Err(format!("VAR_REF 标志位 0x{flags:02x} 含未定义位"));
+            }
+            let n = c.u32()? as usize;
+            check_list(c, n, 4)?;
+            for k in 0..n {
+                let idx = c.u32()?;
+                if k == 0 {
+                    out.var_first_index = Some(idx);
+                }
+                if idx != NONE_REF {
+                    children.push(idx);
+                }
+            }
+            out.var_name = Some(name);
+            out.var_indices_len = n;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        5 => {
+            let expr = c.u32()?;
+            let _ = s(c.u32()?)?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            if expr != NONE_REF {
+                children.push(expr);
+            }
+        }
+        6 => {
+            let _ = s(c.u32()?)?;
+            let _ = c.take(1)?;
+            let n = c.u32()? as usize;
+            check_list(c, n, 4)?;
+            for _ in 0..n {
+                let idx = c.u32()?;
+                if idx != NONE_REF {
+                    children.push(idx);
+                }
+            }
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        7 | 8 => {
+            let _ = s(c.u32()?)?;
+            let operand = c.u32()?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            if operand != NONE_REF {
+                children.push(operand);
+            }
+        }
+        9 => {
+            let _ = s(c.u32()?)?;
+            let left = c.u32()?;
+            let right = c.u32()?;
+            let _ = c.take(1)?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            if left != NONE_REF {
+                children.push(left);
+            }
+            if right != NONE_REF {
+                children.push(right);
+            }
+        }
+        10 => {
+            let cond = c.u32()?;
+            let if_true = c.u32()?;
+            let if_false = c.u32()?;
+            let _ = c.take(1)?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+            if cond != NONE_REF {
+                children.push(cond);
+            }
+            if if_true != NONE_REF {
+                children.push(if_true);
+            }
+            if if_false != NONE_REF {
+                children.push(if_false);
+            }
+        }
+        11 => {
+            let n = c.u32()? as usize;
+            check_list(c, n, 1)?;
+            for _ in 0..n {
+                let part = c.take(1)?[0];
+                match part {
+                    1 => {
+                        let _ = s(c.u32()?)?;
+                    }
+                    2 => {
+                        let ast = c.u32()?;
+                        let conv_tag = c.take(1)?[0];
+                        if ast != NONE_REF {
+                            children.push(ast);
+                        }
+                        match conv_tag {
+                            1 | 2 => {
+                                let width = c.u32()? as i32;
+                                if width != NONE {
+                                    let w = width as u32;
+                                    if w != NONE_REF {
+                                        children.push(w);
+                                    }
+                                }
+                                let _ = c.take(1)?;
+                            }
+                            3 => {
+                                let if_true = c.u32()?;
+                                let if_false = c.u32()?;
+                                if if_true != NONE_REF {
+                                    children.push(if_true);
+                                }
+                                if if_false != NONE_REF {
+                                    children.push(if_false);
+                                }
+                            }
+                            other => return Err(format!("未知格式转换标签 {other}")),
+                        }
+                    }
+                    other => return Err(format!("未知格式部件标签 {other}")),
+                }
+            }
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        12 => {
+            let _ = c.i64()?;
+            let _ = c.i32()?;
+            let _ = c.i32()?;
+        }
+        other => return Err(format!("未知表达式标签 {other}")),
+    }
+    Ok(out)
+}
 
 /// 段 3 正文：`u32 节点数 | u32 语句数 | 串池 | 节点记录区 | 语句记录区`（`ErbcWriter.kt:360-391`）。
 ///
@@ -3453,18 +3718,46 @@ pub(crate) struct StmtNodeTableBuild {
 /// 解每个节点后立即释放，不常驻 `Vec<ExprNode>`；子节点下标严格 `< i` 与
 /// `parse_stmt_pool_nodes` 同判据，局部静态下标（`IntLiteral`）按需从节点区回读。
 pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild, String> {
+    build_stmt_node_table_impl(section, false)
+}
+
+/// 段 3 专用：调用方（`MappedStmtPool::from_program_image`）已并行完成同一串表的
+/// UTF-8 校验（失败即拒），这里直接构造借用切片，省掉主线程对 213 万串的二次校验。
+pub(crate) fn build_stmt_node_table_prevalidated(section: &[u8]) -> Result<StmtNodeTableBuild, String> {
+    build_stmt_node_table_impl(section, true)
+}
+
+#[allow(unsafe_code)]
+fn build_stmt_node_table_impl(section: &[u8], strings_prevalidated: bool) -> Result<StmtNodeTableBuild, String> {
     let mut c = Cur::new(section);
     let node_count = c.u32()? as usize;
     let _stmt_count = c.u32()?;
-    let strs = read_string_table(&mut c)?;
-    ensure_unique_pool_strings(&strs, "段 3")?;
+    let strs: Vec<&str> = if strings_prevalidated {
+        let (data, offsets) = read_string_table_parts(&mut c)?;
+        let count = offsets.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let bytes = &data[offsets[i]..offsets[i + 1]];
+            // SAFETY: 调用方已在 from_program_image 对同一份串表逐项 from_utf8 校验通过，
+            // 此处 offsets 也经 read_string_table_parts 单调/边界校验；失败路径不会走到这里。
+            out.push(unsafe { std::str::from_utf8_unchecked(bytes) });
+        }
+        out
+    } else {
+        read_string_table(&mut c)?
+    };
+    let mut __tm = crate::timing::Timing::from_env("nodescan");
     let node_start = c.at;
     if node_count > section.len().saturating_sub(node_start) {
         return Err(format!("段 3 节点数 {node_count} 超过节点区剩余字节"));
     }
+    __tm.lap("strings");
+    ensure_unique_pool_strings(&strs, "段 3")?;
+    __tm.lap("unique");
     let mut offsets: Vec<u32> = Vec::with_capacity(node_count + 1);
     offsets.push(0);
     let mut children: Vec<u32> = Vec::new();
+    let mut static_children: Vec<u32> = Vec::new();
     let mut scan_max_local = 0u32;
     let mut scan_any_local = false;
     let mut scan_max_result = 0u32;
@@ -3475,15 +3768,12 @@ pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
         if c.at >= section.len() {
             return Err(format!("段 3 第 {i}/{node_count} 个节点越过节点区末尾"));
         }
-        let node = read_expr_node(&mut c, strs.len(), |idx| {
-            strs.get(idx).map(|s| (*s).to_string())
-        })
-        .map_err(|e| format!("段 3 第 {i}/{node_count} 个节点：{e}"))?;
+        let scanned = scan_expr_node(&mut c, strs.len(), &strs, &mut children)
+            .map_err(|e| format!("段 3 第 {i}/{node_count} 个节点：{e}"))?;
         if (c.at - node_start) > u32::MAX as usize {
             return Err("段 3 节点区长度溢出 u32".to_string());
         }
         offsets.push((c.at - node_start) as u32);
-        node.child_indices_into(&mut children);
         for &child in &children {
             if child as usize >= i {
                 return Err(format!(
@@ -3491,25 +3781,24 @@ pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
                 ));
             }
         }
-        if let ExprNode::VarRef { name, indices, .. } = &node {
+        if let Some(name) = scanned.var_name {
             // 与运行时 static_index 同口径：0 个下标取 0，1 个下标须为 IntLiteral 且在范围内。
-            let static_idx: Option<u32> = match indices.len() {
+            let static_idx: Option<u32> = match scanned.var_indices_len {
                 0 => Some(0),
                 1 => {
-                    let child = indices[0] as usize;
+                    let child = scanned.var_first_index.unwrap_or(u32::MAX) as usize;
                     if child < i && child + 1 < offsets.len() {
                         let a = node_start + offsets[child] as usize;
                         let b = node_start + offsets[child + 1] as usize;
                         let mut cc = Cur::new(&section[a..b]);
-                        match read_expr_node(&mut cc, strs.len(), |idx| {
-                            strs.get(idx).map(|s| (*s).to_string())
-                        }) {
-                            Ok(ExprNode::IntLiteral { value, .. })
-                                if value >= 0 && value <= max_static =>
-                            {
-                                Some(value as u32)
-                            }
-                            _ => None,
+                        match scan_expr_node(&mut cc, strs.len(), &strs, &mut static_children) {
+                            Ok(child_node) => match child_node.int_literal {
+                                Some(value) if value >= 0 && value <= max_static => {
+                                    Some(value as u32)
+                                }
+                                _ => None,
+                            },
+                            Err(_) => None,
                         }
                     } else {
                         None
@@ -3518,7 +3807,7 @@ pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
                 _ => None,
             };
             if let Some(idx) = static_idx {
-                match name.as_str() {
+                match name {
                     "LOCAL" | "LOCALS" => {
                         scan_any_local = true;
                         scan_max_local = scan_max_local.max(idx);
@@ -3533,6 +3822,8 @@ pub(crate) fn build_stmt_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
             }
         }
     }
+    __tm.lap("scan");
+    __tm.report();
     if c.at != section.len() {
         return Err(format!(
             "段 3 节点区错位：读完 {node_count} 个节点在 {}，记录区应始于 {}",
@@ -3575,6 +3866,7 @@ pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
     let mut offsets: Vec<u32> = Vec::with_capacity(node_count + 1);
     offsets.push(0);
     let mut children: Vec<u32> = Vec::new();
+    let mut static_children: Vec<u32> = Vec::new();
     let mut scan_max_local = 0u32;
     let mut scan_any_local = false;
     let mut scan_max_result = 0u32;
@@ -3585,15 +3877,12 @@ pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
         if c.at >= node_end {
             return Err(format!("段 2 第 {i}/{node_count} 个节点越过节点区末尾"));
         }
-        let node = read_expr_node(&mut c, strs.len(), |idx| {
-            strs.get(idx).map(|s| (*s).to_string())
-        })
-        .map_err(|e| format!("段 2 第 {i}/{node_count} 个节点：{e}"))?;
+        let scanned = scan_expr_node(&mut c, strs.len(), &strs, &mut children)
+            .map_err(|e| format!("段 2 第 {i}/{node_count} 个节点：{e}"))?;
         if c.at > node_end || (c.at - node_start) > u32::MAX as usize {
             return Err(format!("段 2 表达式节点 {i} 越出节点区末尾 {node_end}"));
         }
         offsets.push((c.at - node_start) as u32);
-        node.child_indices_into(&mut children);
         for &child in &children {
             if child as usize >= i {
                 return Err(format!(
@@ -3601,24 +3890,23 @@ pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
                 ));
             }
         }
-        if let ExprNode::VarRef { name, indices, .. } = &node {
-            let static_idx: Option<u32> = match indices.len() {
+        if let Some(name) = scanned.var_name {
+            let static_idx: Option<u32> = match scanned.var_indices_len {
                 0 => Some(0),
                 1 => {
-                    let child = indices[0] as usize;
+                    let child = scanned.var_first_index.unwrap_or(u32::MAX) as usize;
                     if child < i && child + 1 < offsets.len() {
                         let a = node_start + offsets[child] as usize;
                         let b = node_start + offsets[child + 1] as usize;
                         let mut cc = Cur::new(&section[a..b]);
-                        match read_expr_node(&mut cc, strs.len(), |idx| {
-                            strs.get(idx).map(|s| (*s).to_string())
-                        }) {
-                            Ok(ExprNode::IntLiteral { value, .. })
-                                if value >= 0 && value <= max_static =>
-                            {
-                                Some(value as u32)
-                            }
-                            _ => None,
+                        match scan_expr_node(&mut cc, strs.len(), &strs, &mut static_children) {
+                            Ok(child_node) => match child_node.int_literal {
+                                Some(value) if value >= 0 && value <= max_static => {
+                                    Some(value as u32)
+                                }
+                                _ => None,
+                            },
+                            Err(_) => None,
                         }
                     } else {
                         None
@@ -3627,7 +3915,7 @@ pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
                 _ => None,
             };
             if let Some(idx) = static_idx {
-                match name.as_str() {
+                match name {
                     "LOCAL" | "LOCALS" => {
                         scan_any_local = true;
                         scan_max_local = scan_max_local.max(idx);
@@ -3659,7 +3947,6 @@ pub(crate) fn build_expr_node_table(section: &[u8]) -> Result<StmtNodeTableBuild
     })
 }
 
-/// 从节点区切片解一条表达式节点（供 `MappedStmtPool::decode_node` 按需回读）。
 pub(crate) fn decode_expr_node_slice(
     slice: &[u8],
     strings_len: usize,
@@ -5624,6 +5911,55 @@ pub(crate) fn code_section_len(body: &[u8]) -> Result<Option<usize>, String> {
         return Err(format!("段 5 长度 {} ≠ 4 + {count}×16", body.len()));
     }
     Ok(Some(count))
+}
+
+/// 段 6 布局校验并返回行号条数（不复制）。判据与 [`read_lines`] / [`lines_units_copy`] 相同。
+pub(crate) fn lines_section_len(body: &[u8]) -> Result<usize, String> {
+    let mut c = Cur::new(body);
+    let file_table = c.u32()?;
+    let count = c.u32()? as usize;
+    if file_table != 0 {
+        return Err(format!("段 6 的 fileTableCount={file_table}（v1 恒 0）"));
+    }
+    if body.len() != 8 + count * 4 {
+        return Err(format!("段 6 长度 {} ≠ 8 + {count}×4", body.len()));
+    }
+    Ok(count)
+}
+
+/// 段 8 形参名表流式解码：逐函数把形参名直接落入调用方槽位，避免
+/// `Vec<Vec<Cow>>` 中间表与二次 `into_owned` 分配。校验判据/错误文案与
+/// [`read_param_names`] 逐条一致。
+pub(crate) fn decode_param_names_stream(
+    body: &[u8],
+    mut sink: impl FnMut(usize, Vec<String>) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut c = Cur::new(body);
+    let func_count = c.u32()? as usize;
+    let pool = read_string_table(&mut c)?;
+    if func_count > c.rest().len() / 4 {
+        return Err(format!("段 8 函数数 {func_count} 超过剩余字节可容纳条数"));
+    }
+    for i in 0..func_count {
+        let n = c.u32()? as usize;
+        if n > c.rest().len() / 4 {
+            return Err(format!("段 8 第 {i} 个函数形参数 {n} 超过剩余字节"));
+        }
+        let mut names = Vec::with_capacity(n);
+        for _ in 0..n {
+            let idx = c.u32()? as usize;
+            let s = pool
+                .get(idx)
+                .copied()
+                .ok_or_else(|| format!("段 8 第 {i} 个函数的形参名下标 {idx} 越界"))?;
+            names.push(s.to_string());
+        }
+        sink(i, names)?;
+    }
+    if !c.rest().is_empty() {
+        return Err(format!("段 8 记录区尾部多出 {} 字节", c.rest().len()));
+    }
+    Ok(func_count)
 }
 
 pub(crate) fn decode_lines_raw(body: &[u8]) -> Result<Vec<i32>, String> {
