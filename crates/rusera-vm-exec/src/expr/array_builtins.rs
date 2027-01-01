@@ -148,22 +148,26 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     "{fn_name}函数: 第2参数无法解析为正则表达式: {e}"
                 ))
             })?;
-            let (arr, base): (&[ErbStr], u32) = match target {
-                RefTarget::LocalStr(b) => (&self.locals_str, b),
-                RefTarget::GlobalStr(b) => (&self.globals_str, b),
-                RefTarget::ArgStr(b) => (&self.args_str, b),
-                _ => {
-                    return Err(self.exec_error(
-                        ExecErrorKind::UnsupportedExpression,
-                        &format!("{fn_name} 数组目标类型尚未支持"),
-                    ))
-                }
-            };
             let hit_at = |i: i64| -> Result<bool, ErbError> {
-                let Some(cell) = base
-                    .checked_add(i as u32)
-                    .and_then(|x| arr.get(x as usize))
-                else {
+                let cell: Option<ErbStr> = match target {
+                    RefTarget::LocalStr(b) => b
+                        .checked_add(i as u32)
+                        .and_then(|x| self.locals_str.get(x as usize))
+                        .map(|o| o.clone().unwrap_or_else(ErbStr::empty)),
+                    RefTarget::GlobalStr(b) => b
+                        .checked_add(i as u32)
+                        .and_then(|x| self.globals_str.get(x as usize).cloned()),
+                    RefTarget::ArgStr(b) => b
+                        .checked_add(i as u32)
+                        .and_then(|x| self.args_str.get(x as usize).cloned()),
+                    _ => {
+                        return Err(self.exec_error(
+                            ExecErrorKind::UnsupportedExpression,
+                            &format!("{fn_name} 数组目标类型尚未支持"),
+                        ))
+                    }
+                };
+                let Some(cell) = cell else {
                     return Ok(false);
                 };
                 regex_hit_units(&re, cell.units(), exact)
@@ -613,18 +617,37 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 Some(Value::Str(s)) => s,
                 _ => ErbStr::empty(),
             };
-            let (arr, base): (&[ErbStr], u32) = match target {
-                RefTarget::LocalStr(b) => (&self.locals_str, b),
-                RefTarget::GlobalStr(b) => (&self.globals_str, b),
-                RefTarget::ArgStr(b) => (&self.args_str, b),
-                _ => return Err(self.exec_error(ExecErrorKind::UnsupportedExpression, "MATCH 数组目标类型尚未支持")),
+            let eq_at = |i: i64| -> Result<bool, ErbError> {
+                match target {
+                    RefTarget::LocalStr(b) => {
+                        let Some(cell) = b
+                            .checked_add(i as u32)
+                            .and_then(|x| self.locals_str.get(x as usize))
+                        else {
+                            return Ok(false);
+                        };
+                        Ok(cell
+                            .as_ref()
+                            .map(|s| s == &want)
+                            .unwrap_or_else(|| want.is_empty()))
+                    }
+                    RefTarget::GlobalStr(b) => Ok(b
+                        .checked_add(i as u32)
+                        .and_then(|x| self.globals_str.get(x as usize))
+                        .map(|s| s == &want)
+                        .unwrap_or(false)),
+                    RefTarget::ArgStr(b) => Ok(b
+                        .checked_add(i as u32)
+                        .and_then(|x| self.args_str.get(x as usize))
+                        .map(|s| s == &want)
+                        .unwrap_or(false)),
+                    _ => Err(self.exec_error(ExecErrorKind::UnsupportedExpression, "MATCH 数组目标类型尚未支持")),
+                }
             };
             let mut count = 0i64;
             for i in start..end {
-                if let Some(cell) = base.checked_add(i as u32).and_then(|x| arr.get(x as usize)) {
-                    if cell == &want {
-                        count += 1;
-                    }
+                if eq_at(i)? {
+                    count += 1;
                 }
             }
             return Ok(Value::Int(count));
@@ -755,16 +778,33 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
         let (s, e) = (start as usize, end as usize);
         let elems: Vec<ErbStr> = if is_str {
-            let (arr, base): (&[ErbStr], u32) = match target {
-                RefTarget::LocalStr(b) => (&self.locals_str, b),
-                RefTarget::GlobalStr(b) => (&self.globals_str, b),
-                RefTarget::ArgStr(b) => (&self.args_str, b),
+            match target {
+                RefTarget::LocalStr(b) => {
+                    let seg = self
+                        .locals_str
+                        .get(b as usize..b as usize + len as usize)
+                        .ok_or_else(|| self.exec_error(ExecErrorKind::UnsupportedExpression, "STRJOIN 数组引用越界"))?;
+                    seg[s..e]
+                        .iter()
+                        .map(|o| o.clone().unwrap_or_else(ErbStr::empty))
+                        .collect()
+                }
+                RefTarget::GlobalStr(b) => {
+                    let seg = self
+                        .globals_str
+                        .get(b as usize..b as usize + len as usize)
+                        .ok_or_else(|| self.exec_error(ExecErrorKind::UnsupportedExpression, "STRJOIN 数组引用越界"))?;
+                    seg[s..e].to_vec()
+                }
+                RefTarget::ArgStr(b) => {
+                    let seg = self
+                        .args_str
+                        .get(b as usize..b as usize + len as usize)
+                        .ok_or_else(|| self.exec_error(ExecErrorKind::UnsupportedExpression, "STRJOIN 数组引用越界"))?;
+                    seg[s..e].to_vec()
+                }
                 _ => return Err(self.exec_error(ExecErrorKind::UnsupportedExpression, "STRJOIN 数组目标类型尚未支持")),
-            };
-            let seg = arr
-                .get(base as usize..(base as usize + len as usize))
-                .ok_or_else(|| self.exec_error(ExecErrorKind::UnsupportedExpression, "STRJOIN 数组引用越界"))?;
-            seg[s..e].to_vec()
+            }
         } else {
             if matches!(target, RefTarget::GlobalInt(_)) {
                 self.refresh_result_shadow_from_store();

@@ -173,15 +173,25 @@ fn numeric_check_at(bytes: &[u8], i: &mut usize) -> bool {
 }
 
 fn is_numeric(s: &ErbStr) -> i64 {
-    if s.units().iter().any(|&u| u > 0x7F) {
+    let units = s.units();
+    if units.iter().any(|&u| u > 0x7F) {
         return 0;
     }
-    let bytes: Vec<u8> = s.units().iter().map(|&u| u as u8).collect();
-    if bytes.is_empty() {
+    if units.is_empty() {
         return 0;
     }
+    // 绝大多数调用是 1~8 位短数字串：栈缓冲拷贝，免堆分配/释放。
+    let mut stack = [0u8; 64];
+    let bytes: &[u8] = if units.len() <= stack.len() {
+        for (i, &u) in units.iter().enumerate() {
+            stack[i] = u as u8;
+        }
+        &stack[..units.len()]
+    } else {
+        return is_numeric_slow(units);
+    };
     let mut i = 0usize;
-    if !numeric_check_at(&bytes, &mut i) {
+    if !numeric_check_at(bytes, &mut i) {
         return 0;
     }
     if i < bytes.len() {
@@ -197,6 +207,39 @@ fn is_numeric(s: &ErbStr) -> i64 {
         1
     } else {
         0
+    }
+}
+
+#[cold]
+fn is_numeric_slow(units: &[u16]) -> i64 {
+    let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+    let mut i = 0usize;
+    if !numeric_check_at(&bytes, &mut i) {
+        return 0;
+    }
+    if i < bytes.len() {
+        if bytes[i] != b'.' {
+            return 0;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == bytes.len() { 1 } else { 0 }
+}
+
+pub(super) fn hot_isnumeric(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let s = req_str(args, 0, "ISNUMERIC")?;
+    Ok(Value::Int(is_numeric(s)))
+}
+
+pub(super) fn hot_toint(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let v = super::required(args, 0, "TOINT")?;
+    match v {
+        Value::Int(x) => Ok(Value::Int(*x)),
+        Value::Real(x) => Ok(Value::Int(real_to_long(x.0))),
+        Value::Str(s) => Ok(Value::Int(to_int(s)?)),
     }
 }
 

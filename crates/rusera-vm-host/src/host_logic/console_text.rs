@@ -364,38 +364,142 @@ impl EnclosingFontColors {
     }
 }
 
+/// 零拷贝属性值读取（语义同 [`html_attribute`] 的键/值解析：引号/裸值/空白）。
+/// 热路径（逐格 `<font ...>` 标签）避免为每个属性分配 `String`。
+fn html_attribute_borrowed<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &attrs[key_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            if i >= len {
+                break;
+            }
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < len && (bytes[i] == b'\'' || bytes[i] == b'"') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            let v = &attrs[start..i];
+            if i < len {
+                i += 1;
+            }
+            v
+        } else {
+            let start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &attrs[start..i]
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn named_color_rgb_ci(name: &str) -> Option<i32> {
+    let m = |s: &str| name.eq_ignore_ascii_case(s);
+    if m("black") { Some(0x000000) }
+    else if m("white") { Some(0xFFFFFF) }
+    else if m("red") { Some(0xFF0000) }
+    else if m("green") { Some(0x008000) }
+    else if m("lime") { Some(0x00FF00) }
+    else if m("blue") { Some(0x0000FF) }
+    else if m("yellow") { Some(0xFFFF00) }
+    else if m("cyan") || m("aqua") { Some(0x00FFFF) }
+    else if m("magenta") || m("fuchsia") { Some(0xFF00FF) }
+    else if m("gray") || m("grey") { Some(0x808080) }
+    else if m("silver") { Some(0xC0C0C0) }
+    else if m("maroon") { Some(0x800000) }
+    else if m("olive") { Some(0x808000) }
+    else if m("navy") { Some(0x000080) }
+    else if m("purple") { Some(0x800080) }
+    else if m("teal") { Some(0x008080) }
+    else if m("orange") { Some(0xFFA500) }
+    else { None }
+}
+
+/// 热路径无分配颜色解析：无实体时与 [`color_rgb_of`] 等价（`#RRGGBB`/`0x`/命名色）。
+fn color_rgb_fast(raw: &str) -> Option<i32> {
+    if raw.as_bytes().contains(&b'&') {
+        return color_rgb_of(raw);
+    }
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if !text.starts_with('#') {
+        return named_color_rgb_ci(text);
+    }
+    let mut body = &text[1..];
+    if let Some(rest) = body.strip_prefix("0x") {
+        body = rest;
+    }
+    let value = u32::from_str_radix(body, 16).ok()?;
+    if value <= 0x00FF_FFFF {
+        Some(value as i32)
+    } else {
+        None
+    }
+}
+
 /// 单趟扫出每个 `<font>` 生效点 → 当前字色（`LineBufferConsoleSink.kt:1861`）。
+/// 热路径直扫字节并要求零临时分配（逐格地图行每行上百个 `<font color>` 标签）。
 pub fn enclosing_font_colors(src: &str) -> EnclosingFontColors {
     const MAX_CHARS: usize = 200_000;
     if src.len() > MAX_CHARS {
         return EnclosingFontColors::default();
     }
-    let mut starts = Vec::new();
-    let mut colors = Vec::new();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut starts = Vec::with_capacity(16);
+    let mut colors = Vec::with_capacity(16);
     let mut stack: Vec<Option<i32>> = Vec::new();
     let mut current: Option<i32> = None;
-    let mut pos = 0;
-    while pos < src.len() {
-        let Some(open) = find_ci(src, "<", pos) else { break };
-        if open + 1 >= src.len() {
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
             break;
-        }
-        if find_ci(src, "<!--", open) == Some(open) {
+        };
+        let open = pos + rel;
+        if open + 4 <= len && &bytes[open..open + 4] == b"<!--" {
             match find_ci(src, "-->", open + 4) {
-                Some(end) => pos = end + 3,
+                Some(end) => {
+                    pos = end + 3;
+                    continue;
+                }
                 None => break,
             }
-            continue;
         }
-        let closing = src.as_bytes()[open + 1] == b'/';
+        if open + 1 >= len {
+            break;
+        }
+        let closing = bytes[open + 1] == b'/';
         let name_start = open + if closing { 2 } else { 1 };
         let mut i = name_start;
-        while i < src.len() {
-            let ch = src[i..].chars().next().unwrap();
-            if ch.is_whitespace() || ch == '>' || ch == '/' {
-                break;
-            }
-            i += ch.len_utf8();
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
         }
         let name = &src[name_start..i];
         let Some(end) = find_tag_end(src, i) else { break };
@@ -406,7 +510,9 @@ pub fn enclosing_font_colors(src: &str) -> EnclosingFontColors {
                 }
                 current = stack.last().copied().flatten();
             } else {
-                let color = html_attribute(&src[i..end], "color").and_then(|r| color_rgb_of(&r));
+                let attrs = &src[i..end];
+                let color = html_attribute_borrowed(attrs, "color")
+                    .and_then(|r| color_rgb_fast(r));
                 stack.push(color.or(current));
                 current = stack.last().copied().flatten();
             }

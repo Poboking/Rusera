@@ -198,7 +198,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             let str_end = str_start.saturating_add(frame.str_len as usize);
             if let Some(range) = self.locals_str.get_mut(str_start..str_end) {
                 for s in range {
-                    *s = ErbStr::empty();
+                    *s = None;
                 }
             }
         }
@@ -342,7 +342,7 @@ mod tests {
         exec.globals_str = vec![ErbStr::from_str("old-a"), ErbStr::from_str("old-b"), ErbStr::from_str("keep")];
         exec.globals_real = vec![9.0, 8.0];
         exec.locals_int = vec![11, 12, 21, 31];
-        exec.locals_str = vec![ErbStr::from_str("o1"), ErbStr::from_str("o2"), ErbStr::from_str("m"), ErbStr::from_str("i")];
+        exec.locals_str = vec![Some(ErbStr::from_str("o1")), Some(ErbStr::from_str("o2")), Some(ErbStr::from_str("m")), Some(ErbStr::from_str("i"))];
         exec.locals_float = vec![1.1, 1.2, 2.1, 3.1];
         exec.frames = vec![
             frame(1, 0, 2, 0, 2), // outer recursive invocation of fn 1: keep
@@ -362,8 +362,8 @@ mod tests {
         assert_eq!(exec.globals_real, vec![1.5, 0.0]);
         assert_eq!(exec.locals_int, vec![11, 12, 0, 0], "outer recursion preserved");
         assert_eq!(exec.locals_float, vec![1.1, 1.2, 0.0, 0.0]);
-        assert_eq!(exec.locals_str[0].to_string(), "o1");
-        assert_eq!(exec.locals_str[2].to_string(), "");
+        assert_eq!(exec.locals_str[0].as_ref().unwrap().to_string(), "o1");
+        assert!(exec.locals_str[2].as_ref().map_or(true, |s| s.is_empty()));
         assert_eq!(exec.repeat_count, 0);
     }
 

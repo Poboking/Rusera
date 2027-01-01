@@ -328,7 +328,7 @@ struct FrameTarget {
 #[derive(Default)]
 struct WriteChannels<'a> {
     frame_int: Option<&'a mut [i64]>,
-    frame_str: Option<&'a mut [ErbStr]>,
+    frame_str: Option<&'a mut [Option<ErbStr>]>,
     arg_int: Option<&'a mut [i64]>,
     arg_str: Option<&'a mut [ErbStr]>,
     global_int: Option<&'a mut [i64]>,
@@ -417,7 +417,7 @@ fn collect_local_array_overlay<S: FlatStmtSource>(
                         e.locals_str.len()
                     )))?
                 .iter()
-                .cloned()
+                .map(|o| o.clone().unwrap_or_else(ErbStr::empty))
                 .collect();
             overlay.strs.insert(name.to_string(), vals);
         }
@@ -626,16 +626,32 @@ impl VariableStorePort for StoreVariablePort<'_> {
                                 t.base, t.len
                             )));
                     }
-                    let slice = match t.arena {
-                FrameArena::Global => self.channels.global_str.as_deref_mut(),
-                FrameArena::Arg => self.channels.arg_str.as_deref_mut(),
-                FrameArena::Local => self.channels.frame_str.as_deref_mut(),
+                    match t.arena {
+                        FrameArena::Global => {
+                            let slice = self.channels.global_str.as_deref_mut()
+                                .ok_or_else(|| internal_err("variable_slots::write_str_var", format!("字符串切片未注入（{name}）")))?;
+                            *slice.get_mut(pos).ok_or_else(|| internal_err("variable_slots::write_str_var", format!(
+                                    "字符串数组 {name} 下标 {index} 越界（base={}, len={}）",
+                                    t.base, t.len
+                                )))? = value.clone();
+                        }
+                        FrameArena::Arg => {
+                            let slice = self.channels.arg_str.as_deref_mut()
+                                .ok_or_else(|| internal_err("variable_slots::write_str_var", format!("字符串切片未注入（{name}）")))?;
+                            *slice.get_mut(pos).ok_or_else(|| internal_err("variable_slots::write_str_var", format!(
+                                    "字符串数组 {name} 下标 {index} 越界（base={}, len={}）",
+                                    t.base, t.len
+                                )))? = value.clone();
+                        }
+                        FrameArena::Local => {
+                            let slice = self.channels.frame_str.as_deref_mut()
+                                .ok_or_else(|| internal_err("variable_slots::write_str_var", format!("字符串切片未注入（{name}）")))?;
+                            *slice.get_mut(pos).ok_or_else(|| internal_err("variable_slots::write_str_var", format!(
+                                    "字符串数组 {name} 下标 {index} 越界（base={}, len={}）",
+                                    t.base, t.len
+                                )))? = Some(value.clone());
+                        }
                     }
-                    .ok_or_else(|| internal_err("variable_slots::write_str_var", format!("字符串切片未注入（{name}）")))?;
-                    *slice.get_mut(pos).ok_or_else(|| internal_err("variable_slots::write_str_var", format!(
-                            "字符串数组 {name} 下标 {index} 越界（base={}, len={}）",
-                            t.base, t.len
-                        )))? = value.clone();
                     return Ok(());
                 }
                 FrameKind::Int => {
@@ -707,12 +723,13 @@ impl VariableStorePort for StoreVariablePort<'_> {
         if let Some(t) = self.frame_targets.get(name).copied() {
             if matches!(t.kind, FrameKind::Str) {
                 let pos = t.base as usize + index.max(0) as usize;
-                let slice: &[ErbStr] = match t.arena {
-                    FrameArena::Global => self.channels.global_str.as_deref().unwrap_or(&[]),
-                    FrameArena::Arg => self.channels.arg_str.as_deref().unwrap_or(&[]),
-                    FrameArena::Local => self.channels.frame_str.as_deref().unwrap_or(&[]),
+                let got: Option<ErbStr> = match t.arena {
+                    FrameArena::Global => self.channels.global_str.as_deref().unwrap_or(&[]).get(pos).cloned(),
+                    FrameArena::Arg => self.channels.arg_str.as_deref().unwrap_or(&[]).get(pos).cloned(),
+                    FrameArena::Local => self.channels.frame_str.as_deref().unwrap_or(&[]).get(pos)
+                        .map(|o| o.clone().unwrap_or_else(ErbStr::empty)),
                 };
-                return slice.get(pos).cloned().ok_or_else(|| internal_err("variable_slots::StoreVariablePort::read_str_var", format!("字符串数组 {name} 下标 {index} 越界")));
+                return got.ok_or_else(|| internal_err("variable_slots::StoreVariablePort::read_str_var", format!("字符串数组 {name} 下标 {index} 越界")));
             }
         }
         let id = self.resolve_id(name)?;
@@ -1763,7 +1780,7 @@ mod str_port_utf16_tests {
             const_str_lo: 0,
             const_str_hi: 0,
         });
-        exec.locals_str = vec![hi.clone(), lo.clone()];
+        exec.locals_str = vec![Some(hi.clone()), Some(lo.clone())];
         exec.args_str = vec![lo.clone(), mixed.clone()];
         exec.globals_str = vec![mixed.clone(), hi.clone()];
 
@@ -1795,7 +1812,7 @@ mod str_port_utf16_tests {
         let mut exec = KernelExec::new(img, ExecConfig::default());
 
         let mut locals_int = vec![0i64; 2];
-        let mut locals_str = vec![ErbStr::empty(); 2];
+        let mut locals_str = vec![None; 2];
         let mut args_int = vec![0i64; 2];
         let mut args_str = vec![ErbStr::empty(); 2];
         let mut globals_int = vec![0i64; 2];
@@ -1832,11 +1849,11 @@ mod str_port_utf16_tests {
             assert_eq!(port.read_str_var("P", 1).unwrap().units(), lo.units());
             assert_eq!(port.read_str_var("G", 1).unwrap().units(), mixed.units());
         }
-        assert_eq!(locals_str[0].units(), hi.units());
+        assert_eq!(locals_str[0].as_ref().unwrap().units(), hi.units());
         assert_eq!(args_str[1].units(), lo.units());
         assert_eq!(globals_str[1].units(), mixed.units());
         // Arg 写必须落 args_str，不得错写 locals_str；反之亦然。
-        assert!(locals_str[1].is_empty());
+        assert!(locals_str[1].as_ref().map_or(true, |s| s.is_empty()));
         assert!(args_str[0].is_empty());
     }
 }

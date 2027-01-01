@@ -253,6 +253,21 @@ impl FlatStmtSource for FakeSource {
     fn site(&self, _pc: StmtIdx) -> Site {
         Site::None
     }
+    fn call_typed_site(&self, _pc: StmtIdx) -> Option<(u32, u32, u16, u32, bool)> {
+        None
+    }
+    fn html_print_site(&self, _pc: StmtIdx) -> Option<(u32, u8)> {
+        None
+    }
+    fn assign_site(&self, _pc: StmtIdx) -> Option<(VarRef, u32)> {
+        None
+    }
+    fn jump_target_site(&self, _pc: StmtIdx) -> Option<u32> {
+        None
+    }
+    fn jump_if_false_site(&self, _pc: StmtIdx) -> Option<(u32, u32)> {
+        None
+    }
     fn expr(&self, _e: ExprIdx) -> ExprRec {
         ExprRec { kind: 0, a: 0, b: 0 }
     }

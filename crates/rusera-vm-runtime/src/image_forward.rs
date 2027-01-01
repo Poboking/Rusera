@@ -22,48 +22,59 @@ impl FlatSourceHooks for AdaptedImage {
         &mut self.inner
     }
 
+    #[inline]
     fn func_local_window(&self, fn_id: FnId) -> Option<u32> {
         AdaptedImage::func_local_window(self, fn_id)
     }
 
+    #[inline]
     fn var_dims(&self, name: &str, fn_id: u32) -> Option<VarDims> {
         self.var_dims_table.lookup(name, fn_id)
     }
 
+    #[inline]
     fn private_int_init(&self, fn_id: FnId) -> &[(u32, i64)] {
         self.private_init.int_slots(fn_id as usize).unwrap_or(&[])
     }
 
+    #[inline]
     fn private_str_init(&self, fn_id: FnId) -> &[(u32, String)] {
         self.private_init.str_slots(fn_id as usize).unwrap_or(&[])
     }
 
+    #[inline]
     fn private_const_locals(&self, fn_id: FnId) -> &[(u32, u32, bool)] {
         self.private_init
             .const_locals(fn_id as usize)
             .unwrap_or(&[])
     }
 
+    #[inline]
     fn mapped_bytes(&self) -> u64 {
         self.mapped_bytes
     }
 
+    #[inline]
     fn strings_bytes(&self) -> u64 {
         self.strings_bytes
     }
 
+    #[inline]
     fn block_window_bytes(&self) -> u64 {
         self.block_window_bytes
     }
 
+    #[inline]
     fn block_blocks(&self) -> u32 {
         self.block_blocks
     }
 
+    #[inline]
     fn gap_info(&self, stmt: StmtIdx) -> Option<(u32, &str)> {
         deferred_gap_info(&self.deferred, stmt)
     }
 
+    #[inline]
     fn gap_class(&self, stmt: StmtIdx) -> Option<GapNeutral> {
         let idx = self.deferred.partition_point(|g| g.stmt < stmt);
         self.deferred
@@ -72,14 +83,17 @@ impl FlatSourceHooks for AdaptedImage {
             .and_then(|_| self.gap_classes.get(idx).copied())
     }
 
+    #[inline]
     fn w21_l5_unbound_ref_name(&self, fn_id: u32, _stmt: StmtIdx) -> Option<String> {
         self.private_init.unbound_ref_name(fn_id)
     }
 
+    #[inline]
     fn prepare_function(&mut self, fn_id: FnId) -> Result<(), PrepareError> {
         self.ensure_function(fn_id)
     }
 
+    #[inline]
     fn is_lazy_image(&self) -> bool {
         self.lazy.is_some()
     }

@@ -17,6 +17,74 @@ impl<S: FlatStmtSource> KernelExec<S> {
         let Some(rec) = self.image().dyn_var(rec_id) else {
             return Err(self.exec_error(ExecErrorKind::Internal, "dynamic variable record missing"));
         };
+        // 一维单下标快路（地图逐格 `COLORCOLUMNS:COLUMN`、`CHAR:...` 等占绝大多数）：
+        // 直接读唯一下标/唯一维度并展平，省去栈数组、循环与通用尾维记录。
+        if rec.args_len == 1 && rec.dims_len == 1 {
+            let Some(arg_e) = self.image().dyn_var_arg(rec.args_start) else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "dynamic variable argument missing"));
+            };
+            let max_depth = self.max_expr_depth();
+            let coord = match self.eval_int_fast(arg_e, 0, max_depth) {
+                Ok(v) => v,
+                Err(()) => {
+                    let v = self.eval_value(arg_e)?;
+                    match value_to_i64(&v) {
+                        Some(n) => n,
+                        None => {
+                            return Err(self.exec_error(
+                                ExecErrorKind::InvalidOperand,
+                                "variable index must be an integer",
+                            ))
+                        }
+                    }
+                }
+            };
+            let Some(dim) = self.image().dyn_var_dim(rec.dims_start) else {
+                return Err(self.exec_error(ExecErrorKind::Internal, "dynamic variable dimension missing"));
+            };
+            if coord < 0 || coord >= dim as i64 {
+                if matches!(rec.base_kind, VAR_LOCAL_INT | VAR_LOCAL_STR) {
+                    let name = if rec.base_kind == VAR_LOCAL_STR { "LOCALS" } else { "LOCAL" };
+                    return Err(self.code_error(&format!(
+                        "数组变量\"{name}\"的第1参数({coord})超出数组范围"
+                    )));
+                }
+                return Err(self.exec_error(ExecErrorKind::InvalidOperand, "variable index out of range"));
+            }
+            let slot = rec.base_slot.checked_add(coord as u32).ok_or_else(|| {
+                self.exec_error(ExecErrorKind::InvalidOperand, "variable index out of range")
+            })?;
+            if matches!(rec.base_kind, VAR_LOCAL_INT | VAR_LOCAL_STR) {
+                let is_str = rec.base_kind == VAR_LOCAL_STR;
+                let alias = self
+                    .frames
+                    .last()
+                    .filter(|f| f.ref_len != 0)
+                    .and_then(|f| self.ref_alias_exact(f, rec.base_slot, is_str));
+                if let Some(a) = alias {
+                    let off = coord as u32;
+                    if off >= a.target_len {
+                        return Err(self.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "ref array index out of range",
+                        ));
+                    }
+                    return Ok((VarRef::RefElem { target: a.target, off }, Some((coord, dim as u64))));
+                }
+            }
+            let var = match rec.base_kind {
+                VAR_LOCAL_INT => VarRef::LocalInt(slot),
+                VAR_LOCAL_STR => VarRef::LocalStr(slot),
+                VAR_ARG_INT => VarRef::ArgInt(slot),
+                VAR_ARG_STR => VarRef::ArgStr(slot),
+                VAR_GLOBAL_INT => VarRef::GlobalInt(slot),
+                VAR_GLOBAL_STR => VarRef::GlobalStr(slot),
+                _ => {
+                    return Err(self.exec_error(ExecErrorKind::Internal, "dynamic variable base kind invalid"))
+                }
+            };
+            return Ok((var, Some((coord, dim as u64))));
+        }
         let args_len = rec.args_len as usize;
         let mut stack = [0i64; 8];
         let mut heap: Vec<i64> = Vec::new();
@@ -228,7 +296,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
         match target {
             RefTarget::LocalStr(b) => b
                 .checked_add(off)
-                .and_then(|i| self.locals_str.get(i as usize).cloned())
+                .and_then(|i| self.locals_str.get(i as usize))
+                .map(|o| o.clone().unwrap_or_else(ErbStr::empty))
                 .ok_or_else(|| self.exec_error(ExecErrorKind::InvalidOperand, "str variable index out of range")),
             RefTarget::GlobalStr(b) => b
                 .checked_add(off)
@@ -264,7 +333,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 let Some(s) = self.locals_str.get_mut(i as usize) else {
                     return Err(self.exec_error(ExecErrorKind::InvalidOperand, "str variable index out of range"));
                 };
-                *s = v;
+                *s = Some(v);
             }
             RefTarget::GlobalStr(b) => {
                 let i = b.checked_add(off).ok_or_else(|| self.exec_error(ExecErrorKind::InvalidOperand, "str variable index out of range"))?;
@@ -310,17 +379,20 @@ impl<S: FlatStmtSource> KernelExec<S> {
         true
     }
 
-    /// 无 REF 别名帧的局部 INT 直读（越界/REF 帧返回 None，由调用方回落完整路径）。
-    #[inline]
+    /// 无 REF 别名帧的局部 INT 直读（越界/命中 REF 别名返回 None，由调用方回落完整路径）。
+    #[inline(always)]
     pub(crate) fn local_int_direct(&self, i: u32) -> Option<i64> {
-        let f = self.frames.last()?;
-        if f.ref_len != 0 || i >= f.int_len {
+        let f = self.frames.last().copied()?;
+        if i >= f.int_len {
+            return None;
+        }
+        if f.ref_len != 0 && self.ref_alias_for_value(&f, i, false).is_some() {
             return None;
         }
         self.locals_int.get((f.int_base + i) as usize).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn arg_int_direct(&self, i: u32) -> Option<i64> {
         let f = self.frames.last()?;
         if i >= f.arg_int_len {
@@ -329,16 +401,21 @@ impl<S: FlatStmtSource> KernelExec<S> {
         self.args_int.get((f.arg_int_base + i) as usize).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn local_str_direct(&self, i: u32) -> Option<ErbStr> {
-        let f = self.frames.last()?;
-        if f.ref_len != 0 || i >= f.str_len {
+        let f = self.frames.last().copied()?;
+        if i >= f.str_len {
             return None;
         }
-        self.locals_str.get((f.str_base + i) as usize).cloned()
+        if f.ref_len != 0 && self.ref_alias_for_value(&f, i, true).is_some() {
+            return None;
+        }
+        self.locals_str
+            .get((f.str_base + i) as usize)
+            .map(|o| o.clone().unwrap_or_else(ErbStr::empty))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn arg_str_direct(&self, i: u32) -> Option<ErbStr> {
         let f = self.frames.last()?;
         if i >= f.arg_str_len {
@@ -428,7 +505,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 if i >= str_len {
                     return Err(oor());
                 }
-                self.locals_str.get((str_base + i) as usize).cloned().ok_or_else(oor)
+                self.locals_str
+                    .get((str_base + i) as usize)
+                    .map(|o| o.clone().unwrap_or_else(ErbStr::empty))
+                    .ok_or_else(oor)
             }
             VarRef::ArgStr(i) => {
                 let (arg_str_base, arg_str_len) = match self.frames.last() {
@@ -532,6 +612,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
 
     /// 写保护判定：目标局部槽是否落在当前帧某个 CONST 私有量区间内。
     /// 初值落槽走 `push_callee`，不经过本路径；赋值路径命中即 fail-closed。
+    #[inline]
     pub(crate) fn private_const_violation(&self, slot: u32, is_str: bool) -> bool {
         let Some(f) = self.frames.last() else {
             return false;
@@ -549,6 +630,72 @@ impl<S: FlatStmtSource> KernelExec<S> {
             .private_const_locals(f.fn_id)
             .iter()
             .any(|(base, len, s)| *s == is_str && slot >= *base && slot < base.saturating_add(*len))
+    }
+
+    /// 赋值热路径直写：常见无界/无 REF/非 CONST 的整型目标成功返回 true 并落槽；
+    /// 任何边角（越界、CONST、REF 别名、RESULT/COUNT 镜像）返回 false 交回完整
+    /// [`Self::write_int_var`] 维持逐字一致的错误/副作用面。调用方已求值右值，不含告警。
+    #[inline(always)]
+    pub(crate) fn write_int_var_fast(&mut self, var: VarRef, v: i64) -> bool {
+        match var {
+            VarRef::LocalInt(i) => {
+                let Some(f) = self.frames.last().copied() else {
+                    return false;
+                };
+                if i >= f.int_len {
+                    return false;
+                }
+                if i < 128 {
+                    let word = if i < 64 { f.const_int_lo } else { f.const_int_hi };
+                    if ((word >> (i & 63)) & 1) != 0 {
+                        return false;
+                    }
+                } else if self.private_const_violation(i, false) {
+                    return false;
+                }
+                if f.ref_len != 0 && self.ref_alias_for_value(&f, i, false).is_some() {
+                    return false;
+                }
+                let idx = f.int_base as usize + i as usize;
+                if idx >= self.locals_int.len() {
+                    return false;
+                }
+                self.locals_int[idx] = v;
+                true
+            }
+            VarRef::ArgInt(i) => {
+                let Some(f) = self.frames.last() else {
+                    return false;
+                };
+                if i >= f.arg_int_len {
+                    return false;
+                }
+                let idx = f.arg_int_base as usize + i as usize;
+                if idx >= self.args_int.len() {
+                    return false;
+                }
+                self.args_int[idx] = v;
+                true
+            }
+            VarRef::GlobalInt(i) => {
+                let result_slots = self.getvar_result_slots_cache;
+                if result_slots > 0 && i < result_slots {
+                    return false;
+                }
+                let count_base = self.getvar_count_base_cache;
+                let count_slots = self.getvar_count_slots_cache;
+                if count_slots > 0 && i >= count_base && i - count_base < count_slots {
+                    return false;
+                }
+                let idx = i as usize;
+                if idx >= self.globals_int.len() || self.is_global_const_slot(i, false) {
+                    return false;
+                }
+                self.globals_int[idx] = v;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn write_int_var(&mut self, var: VarRef, v: i64) -> Result<(), ErbError> {
@@ -665,8 +812,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }
                 let idx = (str_base + i) as usize;
                 match self.locals_str.get(idx) {
-                    Some(cur) if cur.ptr_eq(expect) => {
-                        self.locals_str[idx] = ErbStr::empty();
+                    Some(Some(cur)) if cur.ptr_eq(expect) => {
+                        self.locals_str[idx] = None;
                         true
                     }
                     _ => false,
@@ -704,6 +851,62 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
     }
 
+    /// 字符串目标直写快通道：无 REF/非 CONST/未越界的局部/实参/全局槽成功落槽返回
+    /// `Ok(())`；其余边角返回 `Err(s)` 交回完整 `write_str_var` 保持错误/副作用一致。
+    #[inline(always)]
+    pub(crate) fn write_str_var_fast(&mut self, var: VarRef, s: ErbStr) -> Result<(), ErbStr> {
+        match var {
+            VarRef::LocalStr(i) => {
+                let Some(f) = self.frames.last().copied() else {
+                    return Err(s);
+                };
+                if i >= f.str_len {
+                    return Err(s);
+                }
+                if i < 128 {
+                    let word = if i < 64 { f.const_str_lo } else { f.const_str_hi };
+                    if ((word >> (i & 63)) & 1) != 0 {
+                        return Err(s);
+                    }
+                } else if self.private_const_violation(i, true) {
+                    return Err(s);
+                }
+                if f.ref_len != 0 && self.ref_alias_for_value(&f, i, true).is_some() {
+                    return Err(s);
+                }
+                let idx = (f.str_base + i) as usize;
+                let Some(slot) = self.locals_str.get_mut(idx) else {
+                    return Err(s);
+                };
+                *slot = Some(s);
+                Ok(())
+            }
+            VarRef::ArgStr(i) => {
+                let Some(f) = self.frames.last() else {
+                    return Err(s);
+                };
+                if i >= f.arg_str_len {
+                    return Err(s);
+                }
+                let idx = (f.arg_str_base + i) as usize;
+                let Some(slot) = self.args_str.get_mut(idx) else {
+                    return Err(s);
+                };
+                *slot = s;
+                Ok(())
+            }
+            VarRef::GlobalStr(i) => {
+                let idx = i as usize;
+                if idx >= self.globals_str.len() || self.is_global_const_slot(i, true) {
+                    return Err(s);
+                }
+                self.globals_str[idx] = s;
+                Ok(())
+            }
+            _ => Err(s),
+        }
+    }
+
     pub(crate) fn write_str_var(&mut self, var: VarRef, s: ErbStr) -> Result<(), ErbError> {
         let oor = "str variable index out of range";
         match var {
@@ -736,7 +939,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 if idx >= self.locals_str.len() {
                     return Err(self.exec_error(ExecErrorKind::InvalidOperand, oor));
                 }
-                self.locals_str[idx] = s;
+                self.locals_str[idx] = Some(s);
                 Ok(())
             }
             VarRef::ArgStr(i) => {

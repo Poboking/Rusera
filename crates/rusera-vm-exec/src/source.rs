@@ -1814,6 +1814,11 @@ define_flat_source! {
         ref stmt_count() -> u32;
         ref op(pc: StmtIdx) -> u8;
         ref site(pc: StmtIdx) -> Site;
+        ref call_typed_site(pc: StmtIdx) -> Option<(FnId, u32, u16, u32, bool)>;
+        ref html_print_site(pc: StmtIdx) -> Option<(ExprIdx, u8)>;
+        ref assign_site(pc: StmtIdx) -> Option<(VarRef, ExprIdx)>;
+        ref jump_target_site(pc: StmtIdx) -> Option<StmtIdx>;
+        ref jump_if_false_site(pc: StmtIdx) -> Option<(ExprIdx, StmtIdx)>;
         mut prepare_function(_fn_id: FnId) -> Result<(), PrepareError> = {
         Ok(())
     };
@@ -2940,6 +2945,47 @@ impl FlatStmtSource for FlatImage {
     #[inline]
     fn site(&self, pc: StmtIdx) -> Site {
         self.sites[pc as usize].clone()
+    }
+    #[inline]
+    fn call_typed_site(&self, pc: StmtIdx) -> Option<(FnId, u32, u16, u32, bool)> {
+        match &self.sites[pc as usize] {
+            Site::CallTyped {
+                callee,
+                spec_start,
+                spec_len,
+                dst,
+                ret_str,
+            } => Some((*callee, *spec_start, *spec_len, *dst, *ret_str)),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn html_print_site(&self, pc: StmtIdx) -> Option<(ExprIdx, u8)> {
+        match &self.sites[pc as usize] {
+            Site::HtmlPrint { expr, option } => Some((*expr, *option)),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn assign_site(&self, pc: StmtIdx) -> Option<(VarRef, ExprIdx)> {
+        match &self.sites[pc as usize] {
+            Site::Assign { dst, expr } => Some((*dst, *expr)),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn jump_target_site(&self, pc: StmtIdx) -> Option<StmtIdx> {
+        match &self.sites[pc as usize] {
+            Site::Jump { target } => Some(*target),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn jump_if_false_site(&self, pc: StmtIdx) -> Option<(ExprIdx, StmtIdx)> {
+        match &self.sites[pc as usize] {
+            Site::JumpIfFalse { expr, target } => Some((*expr, *target)),
+            _ => None,
+        }
     }
     #[inline]
     fn expr(&self, e: ExprIdx) -> ExprRec {

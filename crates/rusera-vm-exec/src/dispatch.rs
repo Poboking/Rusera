@@ -241,11 +241,11 @@ fn h_nop<S: FlatStmtSource>(_: &mut KernelExec<S>, _pc: StmtIdx) -> Result<Actio
 }
 
 fn h_assign<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<Action, ErbError> {
+    if let Some((dst, expr)) = e.image().assign_site(pc) {
+        e.assign(dst, expr)?;
+        return Ok(Action::Next);
+    }
     match e.image().site(pc) {
-        Site::Assign { dst, expr } => {
-            e.assign(dst, expr)?;
-            Ok(Action::Next)
-        }
         Site::SetArray { rec } => {
             e.set_array(rec)?;
             Ok(Action::Next)
@@ -499,7 +499,11 @@ pub(crate) fn eval_call_arg_bindings_into<S: FlatStmtSource>(
                 let msg = String::from_utf16_lossy(e.image().string(sid));
                 return Err(e.exec_error(ExecErrorKind::InvalidOperand, &msg));
             } else {
-                bindings.push(crate::call::ArgBinding::Value(e.eval_value(expr_idx)?));
+                // 实参热路径：函数调用直进 / 整数快路 / 字符串叶子直读，失败再回落通用
+                // `eval`。所有快路都保持无副作用契约（失败不写状态），语义与慢路一致。
+                let mut arg_depth = 0u32;
+                let value = e.eval_arg_value(expr_idx, &mut arg_depth)?;
+                bindings.push(crate::call::ArgBinding::Value(value));
             }
         } else {
             bindings.push(crate::call::ArgBinding::Omitted);
@@ -522,37 +526,29 @@ pub(crate) fn eval_call_arg_bindings<S: FlatStmtSource>(
 /// A1：`OP_CALL_TYPED` 的处理器：实参按调用点规格表逐位求值（`present=false` 保持
 /// 省略，由 `push_callee_typed` 按被调形参缺省表补齐）。
 fn h_call_typed<S: FlatStmtSource>(e: &mut KernelExec<S>, pc: StmtIdx) -> Result<Action, ErbError> {
-    let site = e.image().site(pc);
-    match site {
-        Site::CallTyped {
-            callee,
+    if let Some((callee, spec_start, spec_len, dst, ret_str)) = e.image().call_typed_site(pc) {
+        let tail = dst == TAIL_CALL_DST;
+        let dst = if tail { NO_DST } else { dst };
+        let mut bindings = std::mem::take(&mut e.call_bindings_scratch);
+        if let Err(err) = eval_call_arg_bindings_into(
+            e,
             spec_start,
             spec_len,
+            Some(callee),
+            &mut bindings,
+        ) {
+            e.call_bindings_scratch = bindings;
+            return Err(err);
+        }
+        Ok(Action::CallTyped {
+            callee,
+            bindings,
             dst,
             ret_str,
-        } => {
-            let tail = dst == TAIL_CALL_DST;
-            let dst = if tail { NO_DST } else { dst };
-            let mut bindings = std::mem::take(&mut e.call_bindings_scratch);
-            if let Err(err) = eval_call_arg_bindings_into(
-                e,
-                spec_start,
-                spec_len,
-                Some(callee),
-                &mut bindings,
-            ) {
-                e.call_bindings_scratch = bindings;
-                return Err(err);
-            }
-            Ok(Action::CallTyped {
-                callee,
-                bindings,
-                dst,
-                ret_str,
-                tail,
-            })
-        }
-        _ => Err(e.exec_error(ExecErrorKind::SiteMismatch, "typed call site mismatch")),
+            tail,
+        })
+    } else {
+        Err(e.exec_error(ExecErrorKind::SiteMismatch, "typed call site mismatch"))
     }
 }
 

@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
+
 use rusera_vm_host::HostBundle;
 use rusera_vm_input::wait::WaitValue;
 use rusera_vm_ports::{BudgetClass, BudgetError, BudgetSnapshot, HeapBudget};
@@ -433,13 +434,13 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     /// 函数调用点解析缓存（按 call_idx 稠密表；0=未解析，高位置位=纯内建 id，
     /// 其余=用户函数 id+1，`u32::MAX`=走慢路（宿主内建/特殊 HTML/未知名））。
     pub(crate) call_res_cache: Vec<u32>,
-    image: S,
+    pub(crate) image: S,
     cfg: ExecConfig,
     table: DispatchTable<S>,
     pub(crate) phase: Phase,
     pub(crate) frames: Vec<Frame>,
     pub(crate) locals_int: Vec<ErbInt>,
-    pub(crate) locals_str: Vec<ErbStr>,
+    pub(crate) locals_str: Vec<Option<ErbStr>>,
     /// 动态私有变量压帧初值（按函数 id 索引；Kotlin `DynamicIntUserVar.scopeIn` /
     /// `DynamicStrUserVar.scopeIn` 每次进作用域填 spec 默认值）。
     pub(crate) local_int_init: Vec<Vec<(u32, i64)>>,
@@ -583,6 +584,8 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
     pub(crate) call_defaults_scratch: Vec<Option<crate::source::ParamDefault>>,
     pub(crate) call_prepared_scratch: Vec<crate::call::BoundParam>,
     pub(crate) call_bindings_scratch: Vec<crate::call::ArgBinding>,
+    /// 表达式内用户调用实参绑定缓冲池：按嵌套深度复用 Vec 容量，消除每调用一次堆分配。
+    pub(crate) expr_bindings_pool: Vec<Vec<crate::call::ArgBinding>>,
     /// 镜像全局元数据缓存（image 装载后不变）：RESULT/COUNT 保留槽边界与全局 CONST 区间。
     pub(crate) getvar_result_slots_cache: u32,
     pub(crate) getvar_count_base_cache: u32,
@@ -594,43 +597,39 @@ pub struct KernelExec<S: FlatStmtSource = FlatImage> {
 /// 解释循环内联热派发：命中 4 个最高频 op 时就地完成，返回 `Ok(true)` 表示已处理并提交 pc；
 /// `Ok(false)` 交给通用 `dispatch_step`（保证 CALL/RETURN/HTML/异常面完全一致）。
 macro_rules! hot_step {
-    ($exec:ident, $pc:expr) => {{
-        let pc = $pc;
+    ($exec:ident, $pc:ident) => {{
         (|| -> Result<bool, ErbError> {
+        let pc = $pc;
         let op = $exec.image.op(pc);
         match op {
-            OP_ASSIGN => match $exec.image.site(pc) {
-                Site::Assign { dst, expr } => {
+            OP_ASSIGN => {
+                if let Some((dst, expr)) = $exec.image().assign_site(pc) {
                     $exec.assign(dst, expr)?;
-                    if let Some(f) = $exec.frames.last_mut() {
-                        f.pc = pc + 1;
-                    }
+                    $pc = pc + 1;
                     Ok(true)
+                } else {
+                    Ok(false)
                 }
-                _ => Ok(false),
-            },
-            OP_JUMP => match $exec.image.site(pc) {
-                Site::Jump { target } => {
+            }
+            OP_JUMP => {
+                if let Some(target) = $exec.image().jump_target_site(pc) {
                     if target >= $exec.image().stmt_count() {
                         Err($exec.exec_error(
                             ExecErrorKind::InvalidOperand,
                             "jump target out of range",
                         ))
                     } else {
-                        if let Some(f) = $exec.frames.last_mut() {
-                            f.pc = target;
-                        }
+                        $pc = target;
                         Ok(true)
                     }
+                } else {
+                    Ok(false)
                 }
-                _ => Ok(false),
-            },
-            OP_JUMP_IF_FALSE => match $exec.image.site(pc) {
-                Site::JumpIfFalse { expr, target } => {
+            }
+            OP_JUMP_IF_FALSE => {
+                if let Some((expr, target)) = $exec.image().jump_if_false_site(pc) {
                     if $exec.eval_bool(expr)? {
-                        if let Some(f) = $exec.frames.last_mut() {
-                            f.pc = pc + 1;
-                        }
+                        $pc = pc + 1;
                     } else {
                         if target >= $exec.image().stmt_count() {
                             return Err($exec.exec_error(
@@ -638,18 +637,15 @@ macro_rules! hot_step {
                                 "jump target out of range",
                             ));
                         }
-                        if let Some(f) = $exec.frames.last_mut() {
-                            f.pc = target;
-                        }
+                        $pc = target;
                     }
                     Ok(true)
+                } else {
+                    Ok(false)
                 }
-                _ => Ok(false),
-            },
+            }
             OP_NOP => {
-                if let Some(f) = $exec.frames.last_mut() {
-                    f.pc = pc + 1;
-                }
+                $pc = pc + 1;
                 Ok(true)
             }
             _ => Ok(false),
@@ -659,6 +655,7 @@ macro_rules! hot_step {
 }
 
 impl<S: FlatStmtSource> KernelExec<S> {
+    #[inline]
     #[inline]
     pub(crate) fn max_expr_depth(&self) -> u32 {
         self.cfg.max_expr_depth
@@ -830,6 +827,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
             call_defaults_scratch: Vec::new(),
             call_prepared_scratch: Vec::new(),
             call_bindings_scratch: Vec::new(),
+            expr_bindings_pool: Vec::new(),
             getvar_result_slots_cache,
             getvar_count_base_cache,
             getvar_count_slots_cache,
@@ -899,9 +897,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
         Ok(exec)
     }
 
+    #[inline]
     pub fn image(&self) -> &S {
         &self.image
     }
+
 
     /// 开启逐语句诊断计时（host 探针专用；生产路径保持 None）。
     pub fn enable_profile(&mut self) {
@@ -978,7 +978,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         if let Some(list) = self.local_str_init.get(fn_id as usize) {
             for (slot, s) in list {
                 if let Some(cell) = self.locals_str.get_mut(base_str as usize + *slot as usize) {
-                    *cell = s.clone();
+                    *cell = Some(s.clone());
                 }
             }
         }
@@ -2700,7 +2700,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         // `Action` 大枚举往返（站点不匹配/异常仍回落统一处理路径以保持错误面一致）。
         match op {
             OP_ASSIGN => {
-                if let Site::Assign { dst, expr } = self.image.site(pc) {
+                if let Some((dst, expr)) = self.image.assign_site(pc) {
                     self.assign(dst, expr)?;
                     if let Some(f) = self.frames.last_mut() {
                         f.pc = pc + 1;
@@ -2709,7 +2709,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }
             }
             OP_JUMP => {
-                if let Site::Jump { target } = self.image.site(pc) {
+                if let Some(target) = self.image.jump_target_site(pc) {
                     if target >= self.image().stmt_count() {
                         return Err(self.exec_error(
                             ExecErrorKind::InvalidOperand,
@@ -2723,7 +2723,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }
             }
             OP_JUMP_IF_FALSE => {
-                if let Site::JumpIfFalse { expr, target } = self.image.site(pc) {
+                if let Some((expr, target)) = self.image.jump_if_false_site(pc) {
                     if self.eval_bool(expr)? {
                         if let Some(f) = self.frames.last_mut() {
                             f.pc = pc + 1;
@@ -2841,10 +2841,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
         args: Vec<Value>,
         want_str: bool,
     ) -> Result<Value, ErbError> {
-        let bindings = args
-            .into_iter()
-            .map(crate::call::ArgBinding::Value)
-            .collect();
+        let mut bindings = self.expr_bindings_pool.pop().unwrap_or_default();
+        bindings.clear();
+        for v in args {
+            bindings.push(crate::call::ArgBinding::Value(v));
+        }
         self.call_user_in_expr_bindings(fn_id, bindings, want_str)
     }
 
@@ -2853,7 +2854,19 @@ impl<S: FlatStmtSource> KernelExec<S> {
     pub(crate) fn call_user_in_expr_bindings(
         &mut self,
         fn_id: FnId,
-        bindings: Vec<crate::call::ArgBinding>,
+        mut bindings: Vec<crate::call::ArgBinding>,
+        want_str: bool,
+    ) -> Result<Value, ErbError> {
+        let result = self.call_user_in_expr_bindings_inner(fn_id, &bindings, want_str);
+        bindings.clear();
+        self.expr_bindings_pool.push(bindings);
+        result
+    }
+
+    fn call_user_in_expr_bindings_inner(
+        &mut self,
+        fn_id: FnId,
+        bindings: &[crate::call::ArgBinding],
         want_str: bool,
     ) -> Result<Value, ErbError> {
         let base = self.frames.len();
@@ -2861,12 +2874,12 @@ impl<S: FlatStmtSource> KernelExec<S> {
         // （ProcessRuntime.kt:3573、:5306）；仅灌 ARG/ARGS 类型桶会让 `#DIM DYNAMIC` 具名形参恒 0。
         // 无头部形参名的旧产物仍走类型桶回退。
         let pushed = if !self.image().func_params(fn_id).is_empty() || bindings.is_empty() {
-            self.push_callee_typed(fn_id, &bindings, NO_DST, false, false)
+            self.push_callee_typed(fn_id, bindings, NO_DST, false, false)
         } else {
             let mut values = Vec::with_capacity(bindings.len());
             for b in bindings {
                 match b {
-                    crate::call::ArgBinding::Value(v) => values.push(v),
+                    crate::call::ArgBinding::Value(v) => values.push(v.clone()),
                     _ => {
                         return Err(self.exec_error(
                             ExecErrorKind::Internal,
@@ -2886,23 +2899,27 @@ impl<S: FlatStmtSource> KernelExec<S> {
             };
         }
         let mut steps: u64 = 0;
+        let mut pc = match self.frames.last() {
+            Some(f) => f.pc,
+            None => return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame")),
+        };
         loop {
             if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
                 self.enter_aborted();
                 return Err(ErbError::Aborted);
             }
             if steps >= MAX_EXPR_CALL_STEPS {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
                 return Err(
                     self.exec_error(ExecErrorKind::Other, "expression call step limit exceeded")
                 );
             }
             steps += 1;
-            let pc = match self.frames.last() {
-                Some(f) => f.pc,
-                None => {
-                    return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame"))
-                }
-            };
             if pc >= self.image().stmt_count() {
                 return Err(self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range"));
             }
@@ -2912,10 +2929,25 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     continue;
                 }
                 Ok(false) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pc = pc;
+                    }
+                    return Err(e);
+                }
+            }
+            if let Some(f) = self.frames.last_mut() {
+                f.pc = pc;
             }
             match self.dispatch_step(pc) {
-                Ok(StepEffect::Continue) => {}
+                Ok(StepEffect::Continue) => {
+                    self.counters.statements += 1;
+                    pc = match self.frames.last() {
+                        Some(f) => f.pc,
+                        None => return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame")),
+                    };
+                    continue;
+                }
                 Ok(StepEffect::Return { value }) => {
                     self.counters.statements += 1;
                     // 尾调已是原地换帧：栈里没有待丢弃的 tail_skip 旧帧，返回只弹当前帧。
@@ -2933,6 +2965,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
                                 ))
                             }
                         }
+                        pc = match self.frames.last() {
+                            Some(f) => f.pc,
+                            None => return Err(self.exec_error(ExecErrorKind::Internal, "expression call lost frame")),
+                        };
                         continue;
                     }
                     let v = match self.do_return_capture(value, want_str) {
@@ -2972,85 +3008,226 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 }
                 Err(e) => return Err(e),
             }
-            self.counters.statements += 1;
         }
     }
 
     pub(crate) fn run_ext(&mut self, mut budget: u64) -> Result<ExtendedYield, CallError> {
-        let mut executed: u64 = 0;
+        let budget_start = budget;
+        let mut stmts: u64 = 0;
+        macro_rules! flush_stmts {
+            () => {
+                if stmts != 0 {
+                    self.counters.statements += stmts;
+                    stmts = 0;
+                }
+            };
+        }
+        // 帧 `pc` 提升为循环局部变量：热指令（ASSIGN/JUMP/JIF/NOP）直接推进局部 `pc`，
+        // 只在非热指令/让出/报错时写回 Frame，省去每语句一次 frames.last_mut() 定位与写。
+        let mut pc = match self.frames.last() {
+            Some(f) => f.pc,
+            None => {
+                let e = self.exec_error(ExecErrorKind::Internal, "running without frame");
+                return self.fail(e);
+            }
+        };
         // [rall-l4] abort 仍逐语句检查：曾试「每 32 条查一次」，实测反而更慢（倒计数 + 分支
         // 构成循环内串行依赖链；`Relaxed` 原子读本身是可与其它工作并行发射的普通 load）：
         // NOP 底噪 5.1~5.5 ns → 6.6~7.1 ns，故不采用。abort 可观测响应保持逐语句级。
+        macro_rules! hot_error_exit {
+            ($e:expr) => {{
+                let e = $e;
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
+                flush_stmts!();
+                if matches!(e, ErbError::Aborted) && self.phase == Phase::Aborted {
+                    return Ok(ExtendedYield::Yield(StepOutcome {
+                        kind: YieldKind::Aborted,
+                        executed: budget_start - budget,
+                        console_seq: self.next_seq,
+                    }));
+                }
+                return self.fail(e)
+            }};
+        }
         loop {
             if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
                 self.enter_aborted();
+                flush_stmts!();
                 return Ok(ExtendedYield::Yield(StepOutcome {
                     kind: YieldKind::Aborted,
-                    executed,
+                    executed: budget_start - budget,
                     console_seq: self.next_seq,
                 }));
             }
             if budget == 0 {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = pc;
+                }
+                flush_stmts!();
+                let executed = budget_start - budget;
                 return Ok(ExtendedYield::Yield(StepOutcome {
                     kind: YieldKind::BudgetExhausted { executed },
                     executed,
                     console_seq: self.next_seq,
                 }));
             }
-            // [rall-l4] 只读 `pc`，不再整帧 `Frame`（80 B）复制：`Frame` 复制是逐语句
-            // 固定成本的第二大项（size_of::<Frame>() = 80）。
-            let pc = match self.frames.last() {
-                Some(f) => f.pc,
-                None => {
-                    let e = self.exec_error(ExecErrorKind::Internal, "running without frame");
-                    return self.fail(e);
-                }
-            };
             if pc >= self.image.stmt_count() {
                 let e = self.exec_error(ExecErrorKind::InvalidOpcode, "pc out of range");
+                flush_stmts!();
                 return self.fail(e);
             }
-            match hot_step!(self, pc) {
-                Ok(true) => {
-                    executed += 1;
+            let op = self.image.op(pc);
+            match op {
+                OP_ASSIGN => {
+                    if let Some((dst, expr)) = self.image.assign_site(pc) {
+                        if let Err(e) = self.assign(dst, expr) {
+                            hot_error_exit!(e);
+                        }
+                        stmts += 1;
+                        budget -= 1;
+                        pc += 1;
+                        continue;
+                    }
+                }
+                OP_JUMP => {
+                    if let Some(target) = self.image.jump_target_site(pc) {
+                        if target >= self.image.stmt_count() {
+                            let e = self.exec_error(
+                                ExecErrorKind::InvalidOperand,
+                                "jump target out of range",
+                            );
+                            hot_error_exit!(e);
+                        }
+                        stmts += 1;
+                        budget -= 1;
+                        pc = target;
+                        continue;
+                    }
+                }
+                OP_JUMP_IF_FALSE => {
+                    if let Some((expr, target)) = self.image.jump_if_false_site(pc) {
+                        let taken = match self.eval_bool(expr) {
+                            Ok(b) => b,
+                            Err(e) => hot_error_exit!(e),
+                        };
+                        if !taken && target >= self.image.stmt_count() {
+                            let e = self.exec_error(
+                                ExecErrorKind::InvalidOperand,
+                                "jump target out of range",
+                            );
+                            hot_error_exit!(e);
+                        }
+                        stmts += 1;
+                        budget -= 1;
+                        pc = if taken { pc + 1 } else { target };
+                        continue;
+                    }
+                }
+                OP_NOP => {
+                    stmts += 1;
                     budget -= 1;
-                    self.counters.statements += 1;
+                    pc += 1;
                     continue;
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    if matches!(e, ErbError::Aborted) && self.phase == Phase::Aborted {
-                        return Ok(ExtendedYield::Yield(StepOutcome {
-                            kind: YieldKind::Aborted,
-                            executed,
-                            console_seq: self.next_seq,
-                        }));
+                OP_CALL_TYPED => {
+                    if let Some((callee, spec_start, spec_len, dst, ret_str)) =
+                        self.image().call_typed_site(pc)
+                    {
+                        let tail = dst == crate::source::TAIL_CALL_DST;
+                        let dst = if tail { crate::source::NO_DST } else { dst };
+                        let mut bindings = std::mem::take(&mut self.call_bindings_scratch);
+                        if let Err(e) = crate::dispatch::eval_call_arg_bindings_into(
+                            self,
+                            spec_start,
+                            spec_len,
+                            Some(callee),
+                            &mut bindings,
+                        ) {
+                            bindings.clear();
+                            self.call_bindings_scratch = bindings;
+                            hot_error_exit!(e);
+                        }
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = pc + 1;
+                        }
+                        let res = self.push_callee_typed(callee, &bindings, dst, ret_str, tail);
+                        bindings.clear();
+                        self.call_bindings_scratch = bindings;
+                        if let Err(e) = res {
+                            let err = match e {
+                                CallError::Erb(inner) => inner,
+                                other => self.exec_error(
+                                    ExecErrorKind::Internal,
+                                    &format!("call failed: {other}"),
+                                ),
+                            };
+                            hot_error_exit!(err);
+                        }
+                        stmts += 1;
+                        budget -= 1;
+                        pc = match self.frames.last() {
+                            Some(f) => f.pc,
+                            None => {
+                                let e = self.exec_error(ExecErrorKind::Internal, "running without frame");
+                                hot_error_exit!(e);
+                            }
+                        };
+                        continue;
                     }
-                    return self.fail(e);
                 }
+                _ => {}
+            }
+            // 非热指令：派发前把当前 pc 同步回帧（处理器/错误诊断按帧 pc 观察）。
+            if let Some(f) = self.frames.last_mut() {
+                f.pc = pc;
             }
             match self.dispatch_step(pc) {
                 Ok(effect) => match effect {
                     StepEffect::Continue => {
-                        executed += 1;
+                        stmts += 1;
                         budget -= 1;
-                        self.counters.statements += 1;
+                        pc = match self.frames.last() {
+                            Some(f) => f.pc,
+                            None => {
+                                let e = self.exec_error(ExecErrorKind::Internal, "running without frame");
+                                flush_stmts!();
+                                return self.fail(e);
+                            }
+                        };
                         continue;
                     }
                     StepEffect::Return { value } => {
-                        executed += 1;
+                        stmts += 1;
                         budget -= 1;
-                        self.counters.statements += 1;
                         match self.do_return(value) {
                             Ok(Some(kind)) => {
+                                flush_stmts!();
                                 return Ok(ExtendedYield::Yield(StepOutcome {
                                     kind,
-                                    executed,
+                                    executed: budget_start - budget,
                                     console_seq: self.next_seq,
                                 }))
                             }
-                            Ok(None) => continue,
-                            Err(e) => return Err(e),
+                            Ok(None) => {
+                                pc = match self.frames.last() {
+                                    Some(f) => f.pc,
+                                    None => {
+                                        let e = self.exec_error(ExecErrorKind::Internal, "running without frame");
+                                        flush_stmts!();
+                                        return self.fail(e);
+                                    }
+                                };
+                                continue;
+                            }
+                            Err(e) => {
+                                flush_stmts!();
+                                return Err(e);
+                            }
                         }
                     }
                     StepEffect::AwaitInput => {
@@ -3067,14 +3244,14 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         );
                         let need_value =
                             matches!(spec, WaitSpec::Number { .. } | WaitSpec::Text { .. });
-                        executed += 1;
-                        self.counters.statements += 1;
+                        stmts += 1;
                         if let Some(f) = self.frames.last_mut() {
                             f.pc = pc + 1;
                         }
                         if self.mes_skip && !stop_mes_skip && !need_value {
                             self.wait_spec = None;
                             budget -= 1;
+                            pc += 1;
                             continue;
                         }
                         // C# EmueraConsole.cs:1505-1514：StopMesskip 跳出 MesSkip 循环并立即清 MesSkip，再进入等待。
@@ -3086,24 +3263,28 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         }
                         self.awaiting = Some(Awaiting::Input);
                         self.wait_spec = Some(spec);
+                        flush_stmts!();
+                        let executed = budget_start - budget + 1;
                         return Ok(ExtendedYield::AwaitingInput { executed });
                     }
                     StepEffect::AwaitTime { until_ms } => {
-                        executed += 1;
-                        self.counters.statements += 1;
+                        stmts += 1;
                         if let Some(f) = self.frames.last_mut() {
                             f.pc = pc + 1;
                         }
                         self.awaiting = Some(Awaiting::Time { until_ms });
+                        flush_stmts!();
+                        let executed = budget_start - budget + 1;
                         return Ok(ExtendedYield::AwaitingTime { executed, until_ms });
                     }
                     StepEffect::Begin { name } => {
-                        executed += 1;
-                        self.counters.statements += 1;
+                        stmts += 1;
                         self.begin_request = Some(name);
                         self.release_frames();
                         self.frames.clear();
                         self.phase = Phase::Returned;
+                        flush_stmts!();
+                        let executed = budget_start - budget + 1;
                         return Ok(ExtendedYield::Yield(StepOutcome {
                             kind: YieldKind::Returned {
                                 has_value: false,
@@ -3116,13 +3297,14 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     StepEffect::Quit { restart, force } => {
                         // W27-L5：QUIT 家族与 BEGIN 同走「清帧 + Returned」出口，退出载荷落
                         // quit_request 由 session/FFI 消费（Kotlin ExecResult.Quit → StmtOutcome.Stop）。
-                        executed += 1;
-                        self.counters.statements += 1;
+                        stmts += 1;
                         self.quit_request =
                             Some(crate::system_statements::QuitRequest { restart, force });
                         self.release_frames();
                         self.frames.clear();
                         self.phase = Phase::Returned;
+                        flush_stmts!();
+                        let executed = budget_start - budget + 1;
                         return Ok(ExtendedYield::Yield(StepOutcome {
                             kind: YieldKind::Returned {
                                 has_value: false,
@@ -3136,13 +3318,14 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         // Process.cs:1860-1861：LoadFrom 成功后 ClearFunctionList() +
                         // SystemState=LoadData_DataLoaded。清函数栈与待处理 BEGIN，交还宿主
                         // 由 BeginFlow 推进 SYSTEM_LOADEND → EVENTLOAD → SHOW_SHOP。
-                        executed += 1;
-                        self.counters.statements += 1;
+                        stmts += 1;
                         self.begin_request = None;
                         self.load_data_request = true;
                         self.release_frames();
                         self.frames.clear();
                         self.phase = Phase::Returned;
+                        flush_stmts!();
+                        let executed = budget_start - budget + 1;
                         return Ok(ExtendedYield::Yield(StepOutcome {
                             kind: YieldKind::Returned {
                                 has_value: false,
@@ -3156,10 +3339,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 Err(e) => {
                     // M3d：表达式内用户函数调用被 abort 置位时，子循环以 `Aborted` 返回；
                     // 状态已是 Aborted（帧保留），这里不能走 fail 把它改写成 Failed。
+                    flush_stmts!();
                     if matches!(e, ErbError::Aborted) && self.phase == Phase::Aborted {
                         return Ok(ExtendedYield::Yield(StepOutcome {
                             kind: YieldKind::Aborted,
-                            executed,
+                            executed: budget_start - budget,
                             console_seq: self.next_seq,
                         }));
                     }
@@ -3187,6 +3371,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         for s in self
             .locals_str
             .iter()
+            .filter_map(|s| s.as_ref())
             .chain(self.args_str.iter())
             .chain(self.globals_str.iter())
         {

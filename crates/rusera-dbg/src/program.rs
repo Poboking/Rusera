@@ -92,6 +92,11 @@ impl FlatStmtSource for SharedImage {
     fn form_count(&self) -> u32 { self.0.form_count() }
     fn op(&self, pc: StmtIdx) -> u8 { self.0.op(pc) }
     fn site(&self, pc: StmtIdx) -> Site { self.0.site(pc) }
+    fn call_typed_site(&self, pc: StmtIdx) -> Option<(rusera_vm_exec::FnId, u32, u16, u32, bool)> { self.0.call_typed_site(pc) }
+    fn html_print_site(&self, pc: StmtIdx) -> Option<(ExprIdx, u8)> { self.0.html_print_site(pc) }
+    fn assign_site(&self, pc: StmtIdx) -> Option<(rusera_vm_exec::VarRef, ExprIdx)> { self.0.assign_site(pc) }
+    fn jump_target_site(&self, pc: StmtIdx) -> Option<StmtIdx> { self.0.jump_target_site(pc) }
+    fn jump_if_false_site(&self, pc: StmtIdx) -> Option<(ExprIdx, StmtIdx)> { self.0.jump_if_false_site(pc) }
     fn w21l4_args(&self, start: u32, len: u8) -> &[ExprIdx] { self.0.w21l4_args(start, len) }
     fn expr(&self, e: ExprIdx) -> ExprRec { self.0.expr(e) }
     fn expr_const(&self, idx: u32) -> i64 { self.0.expr_const(idx) }

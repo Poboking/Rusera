@@ -340,6 +340,62 @@ fn count_ascii_literal(hay: &[u16], needle: &[u16]) -> usize {
     count
 }
 
+pub(super) fn hot_substringu(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let s = req_str(args, 0, "SUBSTRINGU")?;
+    let units = s.units();
+    let len_units = units.len() as i64;
+    let mut start = opt_int(args, 1, 0)? as i32 as i64;
+    let mut len = opt_int(args, 2, -1)? as i32 as i64;
+    if start >= len_units || len == 0 {
+        return Ok(Value::Str(ErbStr::empty()));
+    }
+    if len < 0 || len > len_units {
+        len = len_units;
+    }
+    if start <= 0 {
+        if len == len_units {
+            return Ok(Value::Str(s.clone()));
+        }
+        start = 0;
+    }
+    if start + len > len_units {
+        len = len_units - start;
+    }
+    if start < 0 || len < 0 {
+        return Ok(Value::Str(ErbStr::empty()));
+    }
+    let a = start as usize;
+    let b = (start + len) as usize;
+    Ok(Value::Str(ErbStr::from_units(&units[a..b])))
+}
+
+pub(super) fn hot_htmlescape(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let s = req_str(args, 0, "HTML_ESCAPE")?;
+    if !s
+        .units()
+        .iter()
+        .any(|&u| matches!(u, 0x26 | 0x3E | 0x3C | 0x22 | 0x27))
+    {
+        return Ok(Value::Str(s.clone()));
+    }
+    Ok(Value::Str(ErbStr::from_vec(
+        rusera_vm_fn::html_entities::html_escape(s.units()),
+    )))
+}
+
+pub(super) fn hot_strcount(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let s = req_str(args, 0, "STRCOUNT")?;
+    let pattern = req_str(args, 1, "STRCOUNT")?;
+    if ascii_literal_pattern_len(pattern.units()).is_some() {
+        return Ok(Value::Int(count_ascii_literal(s.units(), pattern.units()) as i64));
+    }
+    invoke_with_warnings("STRCOUNT", args, &mut |_| {})
+}
+
+pub(super) fn hot_tostr(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    invoke_with_warnings("TOSTR", args, &mut |_| {})
+}
+
 pub(super) fn invoke_with_warnings(
     code: &str,
     args: &[Option<Value>],

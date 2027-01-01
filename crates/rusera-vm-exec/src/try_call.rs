@@ -12,7 +12,7 @@
 //!   （`dispatch.rs` `h_call_by_name`：miss 写 0 并 `Action::Next`）。
 #![forbid(unsafe_code)]
 
-use rusera_vm_types::{ErbError, ErbStr, ExecErrorKind};
+use rusera_vm_types::{ErbError, ExecErrorKind};
 
 use crate::call::ArgBinding;
 use crate::dispatch::Action;
@@ -56,7 +56,7 @@ pub(crate) fn write_caller_local_str_empty<S: FlatStmtSource>(e: &mut KernelExec
     let Some(slot) = e.locals_str.get_mut(idx) else {
         return Err(e.exec_error(ExecErrorKind::InvalidOperand, "return dst out of range"));
     };
-    *slot = ErbStr::empty();
+    *slot = None;
     Ok(())
 }
 

@@ -187,6 +187,48 @@ fn as_real(v: &Value) -> Result<f64, ErbError> {
     }
 }
 
+/// 逐格地图等超热内建的紧凑派发：按 `BuiltinId` 一次查表直入专用处理函数，
+/// 跳过 `invoke_pure_with_warnings` 的 row/group/重复 arity/名称字符串匹配开销。
+/// 调用方必须先通过 [`check_arity`]（与 `eval_pure_builtin_from_call` 一致）。
+pub fn try_invoke_hot(
+    id: BuiltinId,
+    args: &[Option<Value>],
+) -> Option<Result<Value, ErbError>> {
+    static TAGS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let tags = TAGS.get_or_init(|| {
+        let mut v = vec![0u8; BUILTINS.len()];
+        let pairs: [(&str, u8); 7] = [
+            ("ISNUMERIC", 1),
+            ("GETBIT", 2),
+            ("SUBSTRINGU", 3),
+            ("STRCOUNT", 4),
+            ("HTML_ESCAPE", 5),
+            ("TOINT", 6),
+            ("TOSTR", 7),
+        ];
+        for (name, tag) in pairs {
+            if let Some(id) = resolve_id(name) {
+                if let Some(slot) = v.get_mut(id.0 as usize) {
+                    *slot = tag;
+                }
+            }
+        }
+        v
+    });
+    let tag = *tags.get(id.0 as usize)?;
+    let res = match tag {
+        1 => convert::hot_isnumeric(args),
+        2 => math::hot_getbit(args),
+        3 => strings::hot_substringu(args),
+        4 => strings::hot_strcount(args),
+        5 => strings::hot_htmlescape(args),
+        6 => convert::hot_toint(args),
+        7 => strings::hot_tostr(args),
+        _ => return None,
+    };
+    Some(res)
+}
+
 /// Invoke a pure builtin by live table id while observing structured warnings.
 /// `None` is an omitted slot.
 pub fn invoke_pure_with_warnings(

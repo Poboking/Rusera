@@ -12,6 +12,15 @@ fn java_double(d: f64) -> String {
     rusera_vm_patch::to_java_format(d)
 }
 
+pub(super) fn hot_getbit(args: &[Option<Value>]) -> Result<Value, ErbError> {
+    let v = req_int(args, 0, "GETBIT")?;
+    let bit = req_int(args, 1, "GETBIT")?;
+    if !(0..=63).contains(&bit) {
+        return Err(code_err("GETBIT", &format!("第 2 个参数 {bit} 越界（0-63）")));
+    }
+    Ok(Value::Int((v >> bit as u32) & 1))
+}
+
 pub(super) fn contains(name: &str) -> bool {
     matches!(
         name,

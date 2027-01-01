@@ -10,6 +10,14 @@ use crate::form_render::{
 use crate::source::*;
 use crate::vm::{ConsoleChunk, KernelExec, PrintKind, RefTarget};
 
+#[derive(Clone, Copy)]
+enum FastStrLoc {
+    Local(u32),
+    Arg(u32),
+    Global(u32),
+    Literal(u32),
+}
+
 /// 无 `HostQueryPort`（或对应查询返回 `None`）时的文档化 headless 兼容缺省。
 /// 运行期真实值由宿主只读查询端口提供，不再把这些 golden 常量当唯一实现。
 const COMPAT_QUERY_FONTS: [&str; 2] = ["黑体", "Saitamaar"];
@@ -504,13 +512,185 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
     }
 
+    /// 字符串比较的借用式叶子解析：只读无副作用，失败返回 None 回落原路径。
+    #[inline]
+    fn fast_str_loc(&mut self, e: ExprIdx) -> Option<FastStrLoc> {
+        if e >= self.image().expr_count() {
+            return None;
+        }
+        let rec = self.image().expr(e);
+        self.fast_str_loc_rec(rec)
+    }
+
+    #[inline]
+    fn fast_str_loc_rec(&mut self, rec: ExprRec) -> Option<FastStrLoc> {
+        match rec.kind {
+            EXPR_STR => {
+                let sid = self.image().expr_str(rec.a);
+                if sid < self.image().string_count() {
+                    Some(FastStrLoc::Literal(sid))
+                } else {
+                    None
+                }
+            }
+            EXPR_LOCAL_STR => {
+                let f = self.frames.last().copied()?;
+                if rec.a >= f.str_len {
+                    return None;
+                }
+                if f.ref_len != 0 && self.ref_alias_for_value(&f, rec.a, true).is_some() {
+                    return None;
+                }
+                if ((f.str_base + rec.a) as usize) >= self.locals_str.len() {
+                    return None;
+                }
+                Some(FastStrLoc::Local(rec.a))
+            }
+            EXPR_ARG_STR => {
+                let f = self.frames.last().copied()?;
+                if rec.a >= f.arg_str_len {
+                    return None;
+                }
+                if ((f.arg_str_base + rec.a) as usize) >= self.args_str.len() {
+                    return None;
+                }
+                Some(FastStrLoc::Arg(rec.a))
+            }
+            EXPR_GLOBAL_STR => {
+                if (rec.a as usize) < self.globals_str.len() {
+                    Some(FastStrLoc::Global(rec.a))
+                } else {
+                    None
+                }
+            }
+            EXPR_DYN_STR => {
+                if !self.dyn_index_leaf_pure(rec.a) {
+                    return None;
+                }
+                let (v, _tail) = self.resolve_dyn_var(rec.a).ok()?;
+                let f = self.frames.last().copied()?;
+                match v {
+                    VarRef::LocalStr(i)
+                        if i < f.str_len
+                            && !(f.ref_len != 0
+                                && self.ref_alias_for_value(&f, i, true).is_some())
+                            && ((f.str_base + i) as usize) < self.locals_str.len() =>
+                    {
+                        Some(FastStrLoc::Local(i))
+                    }
+                    VarRef::ArgStr(i)
+                        if i < f.arg_str_len
+                            && ((f.arg_str_base + i) as usize) < self.args_str.len() =>
+                    {
+                        Some(FastStrLoc::Arg(i))
+                    }
+                    VarRef::GlobalStr(i) if (i as usize) < self.globals_str.len() => {
+                        Some(FastStrLoc::Global(i))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 字符串借用比较：按字面量计费规则检查预算后比较两个已知位置；预算不足返回 None
+    /// 交由慢通道复现 OOM 语义。
+    #[inline]
+    fn compare_fast_strs(
+        &mut self,
+        kind: u8,
+        la: FastStrLoc,
+        lb: FastStrLoc,
+    ) -> Option<Result<i64, ()>> {
+        for loc in [la, lb] {
+            if let FastStrLoc::Literal(sid) = loc {
+                let len = self.image().string(sid).len() as u32;
+                if len > 0
+                    && self
+                        .charge_string_bytes(rusera_vm_types::erbstr_buf_bytes(len))
+                        .is_err()
+                {
+                    return None;
+                }
+            }
+        }
+        let ord = self.fast_str_units(la).cmp(self.fast_str_units(lb));
+        let r = match kind {
+            EXPR_EQ => ord == std::cmp::Ordering::Equal,
+            EXPR_NE => ord != std::cmp::Ordering::Equal,
+            EXPR_LT => ord == std::cmp::Ordering::Less,
+            EXPR_LE => ord != std::cmp::Ordering::Greater,
+            EXPR_GT => ord == std::cmp::Ordering::Greater,
+            _ => ord != std::cmp::Ordering::Less,
+        };
+        Some(Ok(if r { 1 } else { 0 }))
+    }
+
+    #[inline]
+    fn fast_str_units(&self, loc: FastStrLoc) -> &[u16] {
+        match loc {
+            FastStrLoc::Local(i) => {
+                let f = self.frames.last().expect("validated frame");
+                let idx = (f.str_base + i) as usize;
+                match self.locals_str.get(idx) {
+                    Some(Some(s)) => s.units(),
+                    _ => &[],
+                }
+            }
+            FastStrLoc::Arg(i) => {
+                let f = self.frames.last().expect("validated frame");
+                let idx = (f.arg_str_base + i) as usize;
+                self.args_str.get(idx).map(|s| s.units()).unwrap_or(&[])
+            }
+            FastStrLoc::Global(i) => self.globals_str[i as usize].units(),
+            FastStrLoc::Literal(sid) => self.image().string(sid),
+        }
+    }
+
+    /// 热路径实参求值统一入口（内建/用户函数/语句调用点）：函数调用直进 `eval_func_call`，
+    /// 整数纯表达式/字符串叶子走轻量通道，其余回落 `eval` 保持深度/错误语义一致。
+    #[inline]
+    pub(crate) fn eval_arg_value(&mut self, e: ExprIdx, depth: &mut u32) -> Result<Value, ErbError> {
+        let max = self.max_expr_depth();
+        if *depth < max && e < self.image().expr_count() {
+            let rec = self.image().expr(e);
+            match rec.kind {
+                EXPR_FUNC_CALL => {
+                    *depth += 1;
+                    let r = self.eval_func_call(rec.a, depth);
+                    *depth -= 1;
+                    return r;
+                }
+                EXPR_STR | EXPR_LOCAL_STR | EXPR_ARG_STR | EXPR_GLOBAL_STR => {
+                    if let Some(s) = self.try_eval_str_leaf_rec(rec)? {
+                        return Ok(Value::Str(s));
+                    }
+                }
+                _ => {}
+            }
+            if let Ok(v) = self.eval_int_fast_rec(rec, 0, max) {
+                return Ok(Value::Int(v));
+            }
+            if let Some(s) = self.try_eval_str_leaf_rec(rec)? {
+                return Ok(Value::Str(s));
+            }
+        }
+        self.eval(e, depth)
+    }
+
     /// 字符串叶子/模板的快速求值：返回 `Ok(None)` 表示不是快路种类（调用方回落 `eval`），
     /// 不产生任何副作用/预算记账；只读操作返回 `Err` 时与慢通道错误一致。
-    fn try_eval_str_leaf(&mut self, e: ExprIdx) -> Result<Option<ErbStr>, ErbError> {
+    pub(crate) fn try_eval_str_leaf(&mut self, e: ExprIdx) -> Result<Option<ErbStr>, ErbError> {
         if e >= self.image().expr_count() {
             return Ok(None);
         }
         let rec = self.image().expr(e);
+        self.try_eval_str_leaf_rec(rec)
+    }
+
+    #[inline]
+    fn try_eval_str_leaf_rec(&mut self, rec: ExprRec) -> Result<Option<ErbStr>, ErbError> {
         match rec.kind {
             EXPR_STR => {
                 let sid = self.image().expr_str(rec.a);
@@ -593,6 +773,18 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         return Err(self.exec_error(ExecErrorKind::InvalidOperand, "string id out of range"));
                     }
                     return self.eval_str_literal(piece.expr);
+                }
+                // 单占位 `%expr%` 无宽度：直接返回表达式结果本身，省去 Vec 拷贝/二次
+                // ErbStr 分配与重复字符串计费（地图逐格 `%SUBSTRINGU(...)%` 最高频）。
+                if piece.kind == FORM_PIECE_PERCENT && piece.width == NO_EXPR {
+                    let v = self.eval_arg_value(piece.expr, depth)?;
+                    return match v {
+                        Value::Str(s) => Ok(s),
+                        _ => Err(self.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "percent conversion expects string operand",
+                        )),
+                    };
                 }
             }
         }
@@ -1497,7 +1689,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
         depth: &mut u32,
     ) -> Result<Value, ErbError> {
         let caller_fn = self.frames.last().map(|f| f.fn_id).unwrap_or(u32::MAX);
-        let mut bindings = Vec::with_capacity(call.arg_len as usize);
+        let mut bindings = self.expr_bindings_pool.pop().unwrap_or_default();
+        bindings.clear();
+        // 热路径：绝大多数用户函数没有 REF 形参，一次检查即可跳过每个实参的形参表查找。
+        let has_ref_param = self.image().func_params(fid).iter().any(|p| p.is_ref);
         for i in 0..call.arg_len {
             let e = self.image().call_arg(call.arg_start + i);
             if e == NO_EXPR {
@@ -1509,39 +1704,42 @@ impl<S: FlatStmtSource> KernelExec<S> {
             if e >= self.image().expr_count() {
                 return Err(self.exec_error(ExecErrorKind::InvalidOperand, "expr index out of range"));
             }
-            // 惰性求值位（`&&` 右位等）的用户函数调用以 `EXPR_FUNC_CALL` 保留到运行期；
-            // REF 形参位必须恢复实参变量名走 `bind_ref_param`，不能按值求值（否则
-            // `额外参数` 会读成数组首元素字符串，报“必须是引用形式的变量”）。
-            // 热路径不复制整张形参表；在求值前借出不可变 image 判断当前位是否 REF。
-            let formal_is_ref = self.image().func_params(fid).get(i as usize).is_some_and(|p| p.is_ref);
-            if formal_is_ref {
-                let direct = self.image().expr_var_ref(e, caller_fn);
-                let ref_name = match direct {
-                    Some(vr) if !vr.is_system => Some(vr.name),
-                    _ => {
-                        let rec = self.image().expr(e);
-                        if rec.kind == crate::source::EXPR_DYN_STR || rec.kind == crate::source::EXPR_DYN_INT {
-                            self.image().dyn_var(rec.a).and_then(|d| {
-                                let vr = match d.base_kind {
-                                    crate::source::VAR_LOCAL_INT => VarRef::LocalInt(d.base_slot),
-                                    crate::source::VAR_LOCAL_STR => VarRef::LocalStr(d.base_slot),
-                                    crate::source::VAR_GLOBAL_INT => VarRef::GlobalInt(d.base_slot),
-                                    crate::source::VAR_GLOBAL_STR => VarRef::GlobalStr(d.base_slot),
-                                    _ => return None,
-                                };
-                                self.image().var_name_at(caller_fn, vr)
-                            })
-                        } else {
-                            None
+            if has_ref_param {
+                // 惰性求值位（`&&` 右位等）的用户函数调用以 `EXPR_FUNC_CALL` 保留到运行期；
+                // REF 形参位必须恢复实参变量名走 `bind_ref_param`，不能按值求值（否则
+                // `额外参数` 会读成数组首元素字符串，报“必须是引用形式的变量”）。
+                let formal_is_ref = self.image().func_params(fid).get(i as usize).is_some_and(|p| p.is_ref);
+                if formal_is_ref {
+                    let direct = self.image().expr_var_ref(e, caller_fn);
+                    let ref_name = match direct {
+                        Some(vr) if !vr.is_system => Some(vr.name),
+                        _ => {
+                            let rec = self.image().expr(e);
+                            if rec.kind == crate::source::EXPR_DYN_STR || rec.kind == crate::source::EXPR_DYN_INT {
+                                self.image().dyn_var(rec.a).and_then(|d| {
+                                    let vr = match d.base_kind {
+                                        crate::source::VAR_LOCAL_INT => VarRef::LocalInt(d.base_slot),
+                                        crate::source::VAR_LOCAL_STR => VarRef::LocalStr(d.base_slot),
+                                        crate::source::VAR_GLOBAL_INT => VarRef::GlobalInt(d.base_slot),
+                                        crate::source::VAR_GLOBAL_STR => VarRef::GlobalStr(d.base_slot),
+                                        _ => return None,
+                                    };
+                                    self.image().var_name_at(caller_fn, vr)
+                                })
+                            } else {
+                                None
+                            }
                         }
+                    };
+                    if let Some(ref_name) = ref_name {
+                        bindings.push(crate::call::ArgBinding::RefArgName(ref_name));
+                        continue;
                     }
-                };
-                if let Some(ref_name) = ref_name {
-                    bindings.push(crate::call::ArgBinding::RefArgName(ref_name));
-                    continue;
                 }
             }
-            let v = self.eval(e, depth)?;
+            // 实参快路：函数调用直进 `eval_func_call`，整数/字符串叶子走轻量通道；
+            // 全部无副作用，失败回落 `self.eval` 保持深度/错误语义一致。
+            let v = self.eval_arg_value(e, depth)?;
             bindings.push(crate::call::ArgBinding::Value(v));
         }
         self.call_user_in_expr_bindings(fid, bindings, false)
@@ -1560,7 +1758,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         // 热路径（地图逐格 SUBSTRINGU/ISNUMERIC/STRCOUNT 等 ≤8 参调用）用栈数组，
         // 免每次内建调用一次堆分配；超出再回落 Vec。
         if nargs <= 8 {
-            let mut args: [Option<Value>; 8] = std::array::from_fn(|_| None);
+            let mut args: [Option<Value>; 8] = [const { None }; 8];
             for (i, slot) in args.iter_mut().enumerate().take(nargs) {
                 let e = self.image().call_arg(call.arg_start + i as u32);
                 if e == NO_EXPR {
@@ -1570,7 +1768,13 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 if e >= self.image().expr_count() {
                     return Err(self.exec_error(ExecErrorKind::InvalidOperand, "expr index out of range"));
                 }
-                *slot = Some(self.eval(e, depth)?);
+                // 内建实参热路径：函数调用/整数纯表达式/字符串叶子免走通用 eval 分发。
+                *slot = Some(self.eval_arg_value(e, depth)?);
+            }
+            if let Some(r) =
+                rusera_vm_builtins::try_invoke_hot(id, &args[..nargs])
+            {
+                return r;
             }
             rusera_vm_builtins::invoke_pure_with_warnings(id, &args[..nargs], &mut |warning| {
                 self.emit_pure_warning(warning);
@@ -1586,7 +1790,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 if e >= self.image().expr_count() {
                     return Err(self.exec_error(ExecErrorKind::InvalidOperand, "expr index out of range"));
                 }
-                args.push(Some(self.eval(e, depth)?));
+                args.push(Some(self.eval_arg_value(e, depth)?));
             }
             rusera_vm_builtins::invoke_pure_with_warnings(id, &args, &mut |warning| {
                 self.emit_pure_warning(warning);
@@ -1594,7 +1798,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
     }
 
-    fn eval_func_call(&mut self, call_idx: u32, depth: &mut u32) -> Result<Value, ErbError> {
+    pub(crate) fn eval_func_call(&mut self, call_idx: u32, depth: &mut u32) -> Result<Value, ErbError> {
         if call_idx >= self.image().call_expr_count() {
             return Err(self.exec_error(ExecErrorKind::InvalidOperand, "call expr index out of range"));
         }
@@ -2101,72 +2305,103 @@ impl<S: FlatStmtSource> KernelExec<S> {
     /// 整数快路径入口：`Ok(v)` = 纯整数子表达式求值结果；`Err(())` = 形态不受支持，
     /// 调用方原样回落慢通道（错误面/记账面与不优化时逐字相同）。
     #[inline]
-    fn eval_int_fast(&mut self, e: ExprIdx, depth: u32, max_depth: u32) -> Result<i64, ()> {
+    pub(crate) fn eval_int_fast(&mut self, e: ExprIdx, depth: u32, max_depth: u32) -> Result<i64, ()> {
         // 结构：叶子全部内联在本函数（`#[inline]`），运算符节点交给 `eval_int_node` 递归。
         // 这样「1 个双目节点 + 2 个叶子」从 4 次调用压到 1 次；实测每节点 ~3 ns → ~1 ns。
         // 深度语义：`depth` = 本节点深度；子节点一律 `depth + 1`，闸门在入口判一次。
-        if depth >= max_depth {
-            return Err(());
-        }
-        if e >= self.image().expr_count() {
+        if depth >= max_depth || e >= self.image().expr_count() {
             return Err(());
         }
         let rec = self.image().expr(e);
+        self.eval_int_fast_rec(rec, depth, max_depth)
+    }
+
+    /// 叶子快速求值（非递归、内联进运算符节点）：返回 None 表示需要走运算符/慢速节点。
+    #[inline(always)]
+    fn eval_int_leaf(&mut self, rec: ExprRec) -> Option<Result<i64, ()>> {
         match rec.kind {
-            EXPR_INT => Ok(self.image().expr_const(rec.a)),
+            EXPR_INT => Some(Ok(self.image().expr_const(rec.a))),
             // 与 `read_int_var` 的 `GlobalInt` 臂同判据（越界即回落慢通道报错）。
             EXPR_GLOBAL_INT => {
                 // RESULT/COUNT 保留槽有代理/权威镜像，快速通道保持无副作用契约：回落慢通道。
                 let a = rec.a;
                 if a < self.getvar_result_slots_cache {
-                    return Err(());
+                    return Some(Err(()));
                 }
                 let count_base = self.getvar_count_base_cache;
                 let count_slots = self.getvar_count_slots_cache;
                 if count_slots > 0 && a >= count_base && a - count_base < count_slots {
-                    return Err(());
+                    return Some(Err(()));
                 }
-                self.globals_int.get(a as usize).copied().ok_or(())
+                Some(self.globals_int.get(a as usize).copied().ok_or(()))
             }
-            EXPR_LOCAL_INT => self.local_int_direct(rec.a).ok_or(()),
-            EXPR_ARG_INT => self.arg_int_direct(rec.a).ok_or(()),
-            EXPR_SYSTEM_COUNT => Ok(self.repeat_count),
+            EXPR_LOCAL_INT => Some(self.local_int_direct(rec.a).ok_or(())),
+            EXPR_ARG_INT => Some(self.arg_int_direct(rec.a).ok_or(())),
+            EXPR_SYSTEM_COUNT => Some(Ok(self.repeat_count)),
             // 系统整数变量读：与慢通道共用 `read_sys_int`（含 RESULT/COUNT 镜像副作用；
             // 失败路径无状态变更，回落慢通道只为保持逐字相同的错误/诊断面）。
-            EXPR_SYS_INT => self.read_sys_int(rec.a).map_err(|_| ()),
+            EXPR_SYS_INT => Some(self.read_sys_int(rec.a).map_err(|_| ())),
             EXPR_DYN_INT => {
                 // 下标全为无副作用叶子才走快通道：失败回落慢通道重算不会重复任何副作用。
                 if !self.dyn_index_leaf_pure(rec.a) {
-                    return Err(());
+                    return Some(Err(()));
                 }
-                let (v, _tail) = self.resolve_dyn_var(rec.a).map_err(|_| ())?;
-                self.read_int_var(v).map_err(|_| ())
+                let (v, _tail) = match self.resolve_dyn_var(rec.a) {
+                    Ok(x) => x,
+                    Err(_) => return Some(Err(())),
+                };
+                Some(self.read_int_var(v).map_err(|_| ()))
             }
-            _ => self.eval_int_node(rec, depth, max_depth),
+            _ => None,
         }
+    }
+
+    /// 已取出 `ExprRec` 的快速求值（`assign` 顶层已判过范围，免重复取记录）。
+    #[inline]
+    fn eval_int_fast_rec(&mut self, rec: ExprRec, depth: u32, max_depth: u32) -> Result<i64, ()> {
+        if depth >= max_depth {
+            return Err(());
+        }
+        if let Some(r) = self.eval_int_leaf(rec) {
+            return r;
+        }
+        self.eval_int_node(rec, depth, max_depth)
+    }
+
+    /// 运算符子节点快速入口：叶子内联求值，运算符才递归。
+    #[inline]
+    fn eval_int_child(&mut self, e: ExprIdx, depth: u32, max_depth: u32) -> Result<i64, ()> {
+        if depth >= max_depth || e >= self.image().expr_count() {
+            return Err(());
+        }
+        let rec = self.image().expr(e);
+        if let Some(r) = self.eval_int_leaf(rec) {
+            return r;
+        }
+        self.eval_int_node(rec, depth, max_depth)
     }
 
     /// 运算符节点递归体：只在叶子判据未命中时进入（本节点深度已由入口判定）。
     fn eval_int_node(&mut self, rec: ExprRec, depth: u32, max_depth: u32) -> Result<i64, ()> {
         match rec.kind {
             EXPR_ADD | EXPR_SAFE_ADD => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 a.checked_add(b).ok_or(())
             }
             EXPR_SUB | EXPR_SAFE_SUB => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 a.checked_sub(b).ok_or(())
             }
             EXPR_MUL | EXPR_SAFE_MUL => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 a.checked_mul(b).ok_or(())
             }
             EXPR_DIV | EXPR_SAFE_DIV => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 // 除零（慢通道记溢出告警后返回 0）与 `INT_MIN / -1`（慢通道报错）都回落。
                 if b == 0 || (a == i64::MIN && b == -1) {
                     return Err(());
@@ -2174,20 +2409,78 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 Ok(a / b)
             }
             EXPR_MOD | EXPR_SAFE_MOD => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 if b == 0 {
                     return Err(());
                 }
                 Ok(a.wrapping_rem(b))
             }
             EXPR_NEG | EXPR_SAFE_NEG => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
                 a.checked_neg().ok_or(())
             }
             EXPR_EQ | EXPR_NE | EXPR_LT | EXPR_LE | EXPR_GT | EXPR_GE => {
-                let a_res = self.eval_int_fast(rec.a, depth + 1, max_depth);
-                let b_res = self.eval_int_fast(rec.b, depth + 1, max_depth);
+                let ne = self.image().expr_count();
+                let mut tried_fast_str = false;
+                let mut pair: Option<(ExprRec, ExprRec)> = None;
+                if rec.a < ne && rec.b < ne {
+                    let ra = self.image().expr(rec.a);
+                    let rb = self.image().expr(rec.b);
+                    #[inline(always)]
+                    fn int_leaf_kind(k: u8) -> bool {
+                        matches!(
+                            k,
+                            EXPR_INT
+                                | EXPR_LOCAL_INT
+                                | EXPR_ARG_INT
+                                | EXPR_GLOBAL_INT
+                                | EXPR_SYSTEM_COUNT
+                        )
+                    }
+                    // 双整数叶子比较：一次读记录直接取值比较，跳过子节点入口与重复查表。
+                    if int_leaf_kind(ra.kind) && int_leaf_kind(rb.kind) {
+                        if let (Some(Ok(a)), Some(Ok(b))) =
+                            (self.eval_int_leaf(ra), self.eval_int_leaf(rb))
+                        {
+                            let r = match rec.kind {
+                                EXPR_EQ => a == b,
+                                EXPR_NE => a != b,
+                                EXPR_LT => a < b,
+                                EXPR_LE => a <= b,
+                                EXPR_GT => a > b,
+                                _ => a >= b,
+                            };
+                            return Ok(if r { 1 } else { 0 });
+                        }
+                    }
+                    #[inline(always)]
+                    fn str_kind(k: u8) -> bool {
+                        matches!(
+                            k,
+                            EXPR_STR
+                                | EXPR_LOCAL_STR
+                                | EXPR_ARG_STR
+                                | EXPR_GLOBAL_STR
+                                | EXPR_DYN_STR
+                                | EXPR_SYS_STR
+                                | EXPR_FORM
+                        )
+                    }
+                    if str_kind(ra.kind) || str_kind(rb.kind) {
+                        tried_fast_str = true;
+                        if let (Some(la), Some(lb)) =
+                            (self.fast_str_loc_rec(ra), self.fast_str_loc_rec(rb))
+                        {
+                            if let Some(v) = self.compare_fast_strs(rec.kind, la, lb) {
+                                return v;
+                            }
+                        }
+                    }
+                    pair = Some((ra, rb));
+                }
+                let a_res = self.eval_int_child(rec.a, depth + 1, max_depth);
+                let b_res = self.eval_int_child(rec.b, depth + 1, max_depth);
                 if let (Ok(a), Ok(b)) = (a_res, b_res) {
                     let r = match rec.kind {
                         EXPR_EQ => a == b,
@@ -2202,6 +2495,18 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 // 字符串叶子/模板叶子（含无副作用动态下标）比较：逐格地图判定
                 // `CURRENT_STR == ""` / `COLORCOLUMNS:COLUMN == "def"` 是最高频条件之一，
                 // 直接按 UTF-16 单元字典序比较，避免构造两边 `Value` 与慢通道包装。
+                // 先走零克隆借用路径（局部/实参/全局/字面量/纯动态下标），失败再回落克隆路径。
+                if !tried_fast_str {
+                    if let Some((ra, rb)) = pair {
+                        if let (Some(la), Some(lb)) =
+                            (self.fast_str_loc_rec(ra), self.fast_str_loc_rec(rb))
+                        {
+                            if let Some(v) = self.compare_fast_strs(rec.kind, la, lb) {
+                                return v;
+                            }
+                        }
+                    }
+                }
                 let sa = self.try_eval_str_leaf(rec.a).ok().flatten();
                 let sb = self.try_eval_str_leaf(rec.b).ok().flatten();
                 if let (Some(sa), Some(sb)) = (sa, sb) {
@@ -2219,16 +2524,16 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 Err(())
             }
             EXPR_NOT => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
                 Ok(if a != 0 { 0 } else { 1 })
             }
             EXPR_AND | EXPR_NAND => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
                 // 短路次序与慢通道一致：a 已定则不求 b。
                 if a == 0 {
                     return Ok(if rec.kind == EXPR_AND { 0 } else { 1 });
                 }
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 let t = b != 0;
                 Ok(if rec.kind == EXPR_AND {
                     if t { 1 } else { 0 }
@@ -2239,11 +2544,11 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 })
             }
             EXPR_OR | EXPR_NOR => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
                 if a != 0 {
                     return Ok(if rec.kind == EXPR_OR { 1 } else { 0 });
                 }
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 let t = b != 0;
                 Ok(if rec.kind == EXPR_OR {
                     if t { 1 } else { 0 }
@@ -2254,8 +2559,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 })
             }
             EXPR_XOR => {
-                let a = self.eval_int_fast(rec.a, depth + 1, max_depth)?;
-                let b = self.eval_int_fast(rec.b, depth + 1, max_depth)?;
+                let a = self.eval_int_child(rec.a, depth + 1, max_depth)?;
+                let b = self.eval_int_child(rec.b, depth + 1, max_depth)?;
                 Ok(if (a != 0) ^ (b != 0) { 1 } else { 0 })
             }
             _ => Err(()),
@@ -2278,6 +2583,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
         self.eval_int(e)
     }
 
+    #[inline]
     pub(crate) fn eval_bool(&mut self, e: ExprIdx) -> Result<bool, ErbError> {
         let max = self.max_expr_depth();
         if let Ok(v) = self.eval_int_fast(e, 0, max) {
@@ -2521,22 +2827,40 @@ impl<S: FlatStmtSource> KernelExec<S> {
 
     /// 整型目标写一个已求值的右值（与慢通道匹配臂逐项同口径：Int 直写、Real 向零截断、
     /// Str 报类型不匹配）。供 assign 的 EXPR_FUNC_CALL 快路径复用，保证函数只求值一次。
-    fn assign_int_value(&mut self, dst: VarRef, v: Value) -> Result<(), ErbError> {
+    /// 字符串写快通道包装：失败回落完整路径（错误/REF/CONST/系统槽语义不变）。
+    #[inline(always)]
+    fn write_str_auto(&mut self, dst: VarRef, s: ErbStr) -> Result<(), ErbError> {
+        match self.write_str_var_fast(dst, s) {
+            Ok(()) => Ok(()),
+            Err(s) => self.write_str_var(dst, s),
+        }
+    }
+
+    pub(crate) fn assign_int_value(&mut self, dst: VarRef, v: Value) -> Result<(), ErbError> {
         match v {
-            Value::Int(x) => self.write_int_var(dst, x),
-            Value::Real(r) => self.write_int_var(dst, double_to_long(r.0.trunc())),
+            Value::Int(x) => {
+                if self.write_int_var_fast(dst, x) {
+                    Ok(())
+                } else {
+                    self.write_int_var(dst, x)
+                }
+            }
+            Value::Real(r) => {
+                let x = double_to_long(r.0.trunc());
+                if self.write_int_var_fast(dst, x) {
+                    Ok(())
+                } else {
+                    self.write_int_var(dst, x)
+                }
+            }
             Value::Str(_) => Err(self.exec_error(ExecErrorKind::InvalidOperand, "assignment type mismatch")),
         }
     }
 
+    /// 赋值入口（热路径）：整数目标 + 纯整数右值在此内联完成，避免大函数调用与
+    /// 二次分流；其余形态转 `assign_int_other`/`assign_general` 保持完整语义。
+    #[inline]
     pub(crate) fn assign(&mut self, dst: VarRef, expr: ExprIdx) -> Result<(), ErbError> {
-        let rec_opt = if expr < self.image().expr_count() {
-            Some(self.image().expr(expr))
-        } else {
-            None
-        };
-        // [rall-l4] 整数目标 + 纯整数右值：走无副作用快通道（`Err(())` 即原样回落下方
-        // 完整 match，取值/错误/记账全部由慢通道兜住，语义零漂移）。
         if matches!(
             dst,
             VarRef::LocalInt(_)
@@ -2545,40 +2869,134 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 | VarRef::SysInt(_)
                 | VarRef::DynInt(_)
         ) {
-            let max = self.max_expr_depth();
-            if let Ok(v) = self.eval_int_fast(expr, 0, max) {
-                return self.write_int_var(dst, v);
-            }
-            if max > 0 {
-                if let Some(rec) = rec_opt {
-                    // 右值是函数调用（纯内建或用户函数）：只求值一次并直接落槽，避免
-                    // `eval_int_fast` 失败后慢通道再包一层 `eval`/`Value`。
-                    if rec.kind == EXPR_FUNC_CALL {
+            if expr < self.image().expr_count() {
+                let max = self.max_expr_depth();
+                if max > 0 {
+                    let root_rec = self.image().expr(expr);
+                    // 直叶右值融合：常量/局部/实参/全局/循环计数读 + 直写槽一次完成，
+                    // 跳过递归值通道的重复记录读取与分支。
+                    let simple = match root_rec.kind {
+                        EXPR_INT => Some(self.image().expr_const(root_rec.a)),
+                        EXPR_LOCAL_INT => self.local_int_direct(root_rec.a),
+                        EXPR_ARG_INT => self.arg_int_direct(root_rec.a),
+                        EXPR_GLOBAL_INT => {
+                            let a = root_rec.a;
+                            let result_slots = self.getvar_result_slots_cache;
+                            let count_base = self.getvar_count_base_cache;
+                            let count_slots = self.getvar_count_slots_cache;
+                            if (result_slots > 0 && a < result_slots)
+                                || (count_slots > 0 && a >= count_base && a - count_base < count_slots)
+                            {
+                                None
+                            } else {
+                                self.globals_int.get(a as usize).copied()
+                            }
+                        }
+                        EXPR_SYSTEM_COUNT => Some(self.repeat_count),
+                        _ => None,
+                    };
+                    if let Some(v) = simple {
+                        if self.write_int_var_fast(dst, v) {
+                            return Ok(());
+                        }
+                        return self.write_int_var(dst, v);
+                    }
+                    if root_rec.kind == EXPR_FUNC_CALL {
                         let mut depth = 1u32;
-                        let v = self.eval_func_call(rec.a, &mut depth)?;
+                        let v = self.eval_func_call(root_rec.a, &mut depth)?;
                         return self.assign_int_value(dst, v);
                     }
-                    // 右值是无副作用下标的动态整型变量（如 `COLORCOLUMNS:COLUMN` 的整型
-                    // 兄弟/局部数组元素）：解析一次后直接读槽。
-                    if rec.kind == EXPR_DYN_INT && self.dyn_index_leaf_pure(rec.a) {
-                        let (v, _tail) = self.resolve_dyn_var(rec.a)?;
-                        let x = self.read_int_var(v)?;
-                        return self.write_int_var(dst, x);
+                    let leaf_root = matches!(
+                        root_rec.kind,
+                        EXPR_INT
+                            | EXPR_LOCAL_INT
+                            | EXPR_ARG_INT
+                            | EXPR_GLOBAL_INT
+                            | EXPR_SYSTEM_COUNT
+                            | EXPR_SYS_INT
+                            | EXPR_DYN_INT
+                    );
+                    let fast = if leaf_root {
+                        self.eval_int_fast_rec(root_rec, 0, max)
+                    } else {
+                        self.eval_int_node(root_rec, 0, max)
+                    };
+                    if let Ok(v) = fast {
+                        if self.write_int_var_fast(dst, v) {
+                            return Ok(());
+                        }
+                        return self.write_int_var(dst, v);
                     }
+                    return self.assign_int_other(dst, expr, root_rec, max);
                 }
             }
         }
+        self.assign_general(dst, expr)
+    }
+
+    fn assign_int_other(
+        &mut self,
+        dst: VarRef,
+        expr: ExprIdx,
+        root_rec: ExprRec,
+        max: u32,
+    ) -> Result<(), ErbError> {
+        if max > 0 {
+            // 右值是函数调用（纯内建或用户函数）：只求值一次并直接落槽，避免
+            // `eval_int_fast` 失败后慢通道再包一层 `eval`/`Value`。
+            if root_rec.kind == EXPR_FUNC_CALL {
+                let mut depth = 1u32;
+                let v = self.eval_func_call(root_rec.a, &mut depth)?;
+                return self.assign_int_value(dst, v);
+            }
+            // 右值是无副作用下标的动态整型变量（如 `COLORCOLUMNS:COLUMN` 的整型
+            // 兄弟/局部数组元素）：解析一次后直接读槽。
+            if root_rec.kind == EXPR_DYN_INT && self.dyn_index_leaf_pure(root_rec.a) {
+                let (v, _tail) = self.resolve_dyn_var(root_rec.a)?;
+                let x = self.read_int_var(v)?;
+                return self.write_int_var(dst, x);
+            }
+        }
+        self.assign_general(dst, expr)
+    }
+
+    fn assign_general(&mut self, dst: VarRef, expr: ExprIdx) -> Result<(), ErbError> {
+        let rec_opt = if expr < self.image().expr_count() {
+            Some(self.image().expr(expr))
+        } else {
+            None
+        };
         // [perf] 字符串目标 + 字符串叶子/模板右值：直接读写字符串槽，绕过 `eval_value` 的
         // 深度包装/大 `Value` 返回与匹配；语义与下方慢通道逐项一致。
-        if matches!(dst, VarRef::LocalStr(_) | VarRef::ArgStr(_) | VarRef::GlobalStr(_) | VarRef::SysStr(_)) {
+        if matches!(
+            dst,
+            VarRef::LocalStr(_)
+                | VarRef::ArgStr(_)
+                | VarRef::GlobalStr(_)
+                | VarRef::SysStr(_)
+                | VarRef::DynStr(_)
+        ) {
             if let Some(rec) = rec_opt {
                 if rec.kind == EXPR_FORM && self.max_expr_depth() > 0 {
                     let mut depth = 1u32;
                     let s = self.eval_form_str(rec.a, rec.b, &mut depth)?;
-                    return self.write_str_var(dst, s);
+                    return self.write_str_auto(dst, s);
                 }
-                if let Some(s) = self.try_eval_str_leaf(expr)? {
-                    return self.write_str_var(dst, s);
+                if let Some(s) = self.try_eval_str_leaf_rec(rec)? {
+                    return self.write_str_auto(dst, s);
+                }
+                // 字符串右值是函数调用（如 `TEMP_TILE '= HTML_ESCAPE(CURRENT_STR)`）：
+                // 只求值一次并直接落槽，省去 `eval_value` 包装。
+                if rec.kind == EXPR_FUNC_CALL && self.max_expr_depth() > 0 {
+                    let mut depth = 1u32;
+                    let v = self.eval_func_call(rec.a, &mut depth)?;
+                    return match v {
+                        Value::Str(s) => self.write_str_auto(dst, s),
+                        _ => Err(self.exec_error(
+                            ExecErrorKind::InvalidOperand,
+                            "assignment type mismatch",
+                        )),
+                    };
                 }
                 // [perf] 字符串拼接 `X = A + B`：叶子/模板直取，右值同样直取或回落 eval_value。
                 if rec.kind == EXPR_STR_ADD {
@@ -2631,7 +3049,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         }
                         let _ = self.take_str_slot_if_same(dst, &x);
                         let result = x.append_cow(&yv);
-                        return self.write_str_var(dst, result);
+                        return self.write_str_auto(dst, result);
                     }
                     let mut depth = 1u32;
                     if let Some(x) = self.try_eval_str_operand(rec.a, &mut depth)? {
@@ -2650,20 +3068,8 @@ impl<S: FlatStmtSource> KernelExec<S> {
                         };
                         let result = self.concat_strings_owned(x, &yv)?;
                         if let Value::Str(s) = result {
-                            return self.write_str_var(dst, s);
+                            return self.write_str_auto(dst, s);
                         }
-                    } else if rec.kind == EXPR_FUNC_CALL && self.max_expr_depth() > 0 {
-                        // 字符串右值是函数调用（如 `TEMP_TILE '= HTML_ESCAPE(CURRENT_STR)`）：
-                        // 只求值一次并直接落槽，省去 `eval_value` 包装。
-                        let mut depth = 1u32;
-                        let v = self.eval_func_call(rec.a, &mut depth)?;
-                        return match v {
-                            Value::Str(s) => self.write_str_var(dst, s),
-                            _ => Err(self.exec_error(
-                                ExecErrorKind::InvalidOperand,
-                                "assignment type mismatch",
-                            )),
-                        };
                     }
                 }
             }

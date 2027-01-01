@@ -180,22 +180,27 @@ impl<S: FlatStmtSource> KernelExec<S> {
         ret_dst: u32,
         ret_str: bool,
     ) {
-        let (mut ci_lo, mut ci_hi, mut cs_lo, mut cs_hi) = (0u64, 0u64, 0u64, 0u64);
-        for &(base, len, is_str) in self.image().private_const_locals(fn_id) {
-            if base >= 128 || len == 0 {
-                continue;
-            }
-            let end = base.saturating_add(len).min(128);
-            let (lo, hi) = if is_str {
-                (&mut cs_lo, &mut cs_hi)
-            } else {
-                (&mut ci_lo, &mut ci_hi)
-            };
-            for slot in base..end {
-                if slot < 64 {
-                    *lo |= 1u64 << slot;
+        let mut ci_lo = 0u64;
+        let mut ci_hi = 0u64;
+        let mut cs_lo = 0u64;
+        let mut cs_hi = 0u64;
+        if !self.image().private_const_locals(fn_id).is_empty() {
+            for &(base, len, is_str) in self.image().private_const_locals(fn_id) {
+                if base >= 128 || len == 0 {
+                    continue;
+                }
+                let end = base.saturating_add(len).min(128);
+                let (lo, hi) = if is_str {
+                    (&mut cs_lo, &mut cs_hi)
                 } else {
-                    *hi |= 1u64 << (slot - 64);
+                    (&mut ci_lo, &mut ci_hi)
+                };
+                for slot in base..end {
+                    if slot < 64 {
+                        *lo |= 1u64 << slot;
+                    } else {
+                        *hi |= 1u64 << (slot - 64);
+                    }
                 }
             }
         }
@@ -322,28 +327,31 @@ impl<S: FlatStmtSource> KernelExec<S> {
         self.locals_int
             .resize(base_int as usize + shape.local_int as usize, 0);
         self.locals_str
-            .resize(base_str as usize + shape.local_str as usize, ErbStr::empty());
+            .resize(base_str as usize + shape.local_str as usize, None);
         self.locals_float
             .resize(base_float as usize + local_float as usize, 0.0);
         // 纯私有局部量帧初值落槽（镜像全局 dims 装载初值口径）；CONST 区间由写路径保护。
         // 热路径不复制整个初值表 Vec：空表（绝大多数函数）零分配零触碰，非空表逐项按值搬运。
-        let int_init_len = self.image().private_int_init(fn_id).len();
-        for i in 0..int_init_len {
-            let (slot, v) = self.image().private_int_init(fn_id)[i];
-            let idx = base_int as usize + slot as usize;
-            if idx < self.locals_int.len() {
-                self.locals_int[idx] = v;
+        {
+            let image = &self.image;
+            let locals_int = &mut self.locals_int;
+            let base = base_int as usize;
+            for &(slot, v) in image.private_int_init(fn_id) {
+                let idx = base + slot as usize;
+                if idx < locals_int.len() {
+                    locals_int[idx] = v;
+                }
             }
         }
-        let str_init_len = self.image().private_str_init(fn_id).len();
-        for i in 0..str_init_len {
-            let (slot, s) = {
-                let (slot, s) = &self.image().private_str_init(fn_id)[i];
-                (*slot, s.clone())
-            };
-            let idx = base_str as usize + slot as usize;
-            if idx < self.locals_str.len() {
-                self.locals_str[idx] = ErbStr::from_str(&s);
+        {
+            let image = &self.image;
+            let locals_str = &mut self.locals_str;
+            let base = base_str as usize;
+            for (slot, s) in image.private_str_init(fn_id) {
+                let idx = base + *slot as usize;
+                if idx < locals_str.len() {
+                    locals_str[idx] = Some(ErbStr::from_str(s));
+                }
             }
         }
         self.apply_local_init(fn_id, base_int, base_str);
@@ -367,6 +375,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
         }
     }
 
+    /// A1：按被调形参表（`func_params(fn_id)`）逐位绑定实参。
+    /// 语义锚：`ProcessRuntime.kt:3778-3860`（ARG/ARGS 写参数桶、具名形参写私有槽、
+    /// str→int 拒绝、int→str 自动 `intArgToStr` TOSTR）、`:4097-4200`（省略位写显式默认/隐式 0/""）、
+    /// Kotlin `Vm.kt:3335-3360`（str 返回值写 `ret_str` 槽，非 str 返回在 str 位写 ""）。
     /// A1：按被调形参表（`func_params(fn_id)`）逐位绑定实参。
     /// 语义锚：`ProcessRuntime.kt:3778-3860`（ARG/ARGS 写参数桶、具名形参写私有槽、
     /// str→int 拒绝、int→str 自动 `intArgToStr` TOSTR）、`:4097-4200`（省略位写显式默认/隐式 0/""）、
@@ -397,22 +409,261 @@ impl<S: FlatStmtSource> KernelExec<S> {
             }
             None
         };
-        // 形参表/缺省表/预计算结果全部复用 KernelExec 的 scratch Vec，热路径零堆分配。
+        // 热路径：普通按值调用且形参/实参类型直接匹配（地图逐格 GETMAP/APPLYCOLOR 等
+        // 占全部 CALL_TYPED 的绝大多数）时，跳过形参/缺省表栈拷贝、prepared Vec 与
+        // BoundParam 中间层，在一次校验后直接落新帧槽；任何转换/默认/目标边角回落原路径。
+        if replaced.is_none()
+            && self.try_push_callee_typed_simple(fn_id, shape, bindings, dst, ret_str)?
+        {
+            return Ok(());
+        }
+        // 形参表/缺省表：绝大多数函数 ≤8 位，直接拷到栈数组；只有超长表才动
+        // scratch Vec，避免每次调用 take/clear/extend/归还四步簿记。
+        const STACK_PARAMS: usize = 8;
+        let nparams = self.image().func_params(fn_id).len();
+        let ndefaults = self.image().func_param_defaults(fn_id).len();
+        if nparams <= STACK_PARAMS && ndefaults <= STACK_PARAMS {
+            const EMPTY_SLOT: ParamSlot = ParamSlot {
+                target: ParamTarget::ArgInt(0),
+                is_str: true,
+                is_ref: false,
+                ref_scalar: false,
+            };
+            let mut pbuf = [EMPTY_SLOT; STACK_PARAMS];
+            let mut dbuf: [Option<ParamDefault>; STACK_PARAMS] = [None; STACK_PARAMS];
+            {
+                let ps = self.image().func_params(fn_id);
+                pbuf[..nparams].copy_from_slice(ps);
+                let ds = self.image().func_param_defaults(fn_id);
+                dbuf[..ndefaults].copy_from_slice(ds);
+            }
+            return self.push_callee_typed_bound(
+                fn_id,
+                shape,
+                &pbuf[..nparams],
+                &dbuf[..ndefaults],
+                bindings,
+                dst,
+                ret_str,
+                replaced,
+            );
+        }
+        // 超长形参表走复用 scratch；无论成功失败都归还容量。
         self.stow_func_params(fn_id);
         let params = std::mem::take(&mut self.call_params_scratch);
         let defaults = std::mem::take(&mut self.call_defaults_scratch);
+        let result = self.push_callee_typed_bound(
+            fn_id, shape, &params, &defaults, bindings, dst, ret_str, replaced,
+        );
+        self.call_params_scratch = params;
+        self.call_defaults_scratch = defaults;
+        result
+    }
+
+    /// 简单按值调用的直写快通道：仅覆盖形参全为 Arg/Local 槽、无 REF、实参类型与
+    /// 形参类型一一匹配且无字符串默认值的常见情形；返回 `Ok(false)` 表示交由完整
+    /// `push_callee_typed_bound` 路径保持转换/错误/默认语义。校验全部通过后才提交任何状态。
+    fn try_push_callee_typed_simple(
+        &mut self,
+        fn_id: FnId,
+        shape: CalleeShape,
+        bindings: &[ArgBinding],
+        dst: u32,
+        ret_str: bool,
+    ) -> Result<bool, CallError> {
+        {
+            let image = &self.image;
+            let params = image.func_params(fn_id);
+            let defaults = image.func_param_defaults(fn_id);
+            for (i, p) in params.iter().enumerate() {
+                if p.is_ref {
+                    return Ok(false);
+                }
+                let int_target = match p.target {
+                    ParamTarget::ArgInt(n) => {
+                        if n >= shape.arg_int {
+                            return Ok(false);
+                        }
+                        true
+                    }
+                    ParamTarget::ArgStr(n) => {
+                        if n >= shape.arg_str {
+                            return Ok(false);
+                        }
+                        false
+                    }
+                    ParamTarget::Var(VarRef::LocalInt(n)) => {
+                        if n >= shape.local_int {
+                            return Ok(false);
+                        }
+                        true
+                    }
+                    ParamTarget::Var(VarRef::LocalStr(n)) => {
+                        if n >= shape.local_str {
+                            return Ok(false);
+                        }
+                        false
+                    }
+                    ParamTarget::Var(VarRef::GlobalInt(n)) => {
+                        if (n as usize) >= self.globals_int.len()
+                            || self.is_global_const_slot(n, false)
+                        {
+                            return Ok(false);
+                        }
+                        true
+                    }
+                    ParamTarget::Var(VarRef::GlobalStr(n)) => {
+                        if (n as usize) >= self.globals_str.len()
+                            || self.is_global_const_slot(n, true)
+                        {
+                            return Ok(false);
+                        }
+                        false
+                    }
+                    _ => {
+                        return Ok(false);
+                    }
+                };
+                match bindings.get(i) {
+                    Some(ArgBinding::Value(Value::Int(_))) => {
+                        if !int_target {
+                            return Ok(false);
+                        }
+                    }
+                    Some(ArgBinding::Value(Value::Str(_))) => {
+                        if int_target {
+                            return Ok(false);
+                        }
+                    }
+                    Some(ArgBinding::Omitted) | None => {
+                        let def = defaults.get(i).copied().flatten();
+                        if int_target {
+                            if matches!(def, Some(ParamDefault::Str(_))) {
+                                return Ok(false);
+                            }
+                        } else if def.is_some() {
+                            return Ok(false);
+                        }
+                    }
+                    _ => {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let nparams = self.image().func_params(fn_id).len();
+        if bindings.len() > nparams {
+            self.counters.extra_args_ignored += (bindings.len() - nparams) as u64;
+        }
+        let arena = self.alloc_callee_arenas(fn_id, &shape)?;
+        let ai_len = self.args_int.len() + shape.arg_int as usize;
+        self.args_int.resize(ai_len, 0);
+        let as_len = self.args_str.len() + shape.arg_str as usize;
+        self.args_str.resize(as_len, ErbStr::empty());
+        self.push_callee_frame(fn_id, &shape, arena, dst, ret_str);
+        let image = &self.image;
+        let params = image.func_params(fn_id);
+        let defaults = image.func_param_defaults(fn_id);
+        let locals_int = &mut self.locals_int;
+        let locals_str = &mut self.locals_str;
+        let args_int = &mut self.args_int;
+        let args_str = &mut self.args_str;
+        let globals_int = &mut self.globals_int;
+        let globals_str = &mut self.globals_str;
+        for (i, p) in params.iter().enumerate() {
+            match p.target {
+                ParamTarget::ArgInt(n) => {
+                    let v = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Int(v))) => *v,
+                        _ => match defaults.get(i).copied().flatten() {
+                            Some(ParamDefault::Int(v)) => v,
+                            _ => 0,
+                        },
+                    };
+                    args_int[(arena.arg_int_base + n) as usize] = v;
+                }
+                ParamTarget::ArgStr(n) => {
+                    let s = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Str(s))) => s.clone(),
+                        _ => ErbStr::empty(),
+                    };
+                    args_str[(arena.arg_str_base + n) as usize] = s;
+                }
+                ParamTarget::Var(VarRef::LocalInt(n)) => {
+                    let v = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Int(v))) => *v,
+                        _ => match defaults.get(i).copied().flatten() {
+                            Some(ParamDefault::Int(v)) => v,
+                            _ => 0,
+                        },
+                    };
+                    locals_int[(arena.base_int + n) as usize] = v;
+                }
+                ParamTarget::Var(VarRef::LocalStr(n)) => {
+                    let s = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Str(s))) => s.clone(),
+                        _ => ErbStr::empty(),
+                    };
+                    locals_str[(arena.base_str + n) as usize] = Some(s);
+                }
+                ParamTarget::Var(VarRef::GlobalInt(n)) => {
+                    let v = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Int(v))) => *v,
+                        _ => match defaults.get(i).copied().flatten() {
+                            Some(ParamDefault::Int(v)) => v,
+                            _ => 0,
+                        },
+                    };
+                    globals_int[n as usize] = v;
+                }
+                ParamTarget::Var(VarRef::GlobalStr(n)) => {
+                    let s = match bindings.get(i) {
+                        Some(ArgBinding::Value(Value::Str(s))) => s.clone(),
+                        _ => ErbStr::empty(),
+                    };
+                    globals_str[n as usize] = s;
+                }
+                _ => unreachable!("validated simple parameter target"),
+            }
+        }
+        self.note_callee_pushed();
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_callee_typed_bound(
+        &mut self,
+        fn_id: FnId,
+        shape: CalleeShape,
+        params: &[ParamSlot],
+        defaults: &[Option<ParamDefault>],
+        bindings: &[ArgBinding],
+        dst: u32,
+        ret_str: bool,
+        replaced: Option<Frame>,
+    ) -> Result<(), CallError> {
+        // 形参预计算结果复用 scratch Vec，热路径零堆分配。
         let mut prepared = std::mem::take(&mut self.call_prepared_scratch);
         prepared.clear();
         if bindings.len() > params.len() {
             self.counters.extra_args_ignored += (bindings.len() - params.len()) as u64;
         }
         // 绑定阶段：类型/参数下标/REF 归属全部在旧帧仍有效、尚未扣新预算时完成。
-        let caller = self.frames.last().copied();
+        // 仅含 REF 形参的函数才需要复制调用者帧（普通值形参路径不读 caller）。
+        let caller = if params.iter().any(|p| p.is_ref) {
+            self.frames.last().copied()
+        } else {
+            None
+        };
         let prep = self.prepare_typed_params(
-            fn_id, &shape, &params, &defaults, bindings, caller.as_ref(), &mut prepared,
+            fn_id,
+            &shape,
+            params,
+            defaults,
+            bindings,
+            caller.as_ref(),
+            &mut prepared,
         );
-        self.call_params_scratch = params;
-        self.call_defaults_scratch = defaults;
         if let Err(e) = prep {
             self.call_prepared_scratch = prepared;
             return Err(e);
@@ -425,10 +676,10 @@ impl<S: FlatStmtSource> KernelExec<S> {
             self.release_frame_storage(old);
         }
         let arena = self.alloc_callee_arenas(fn_id, &shape)?;
-        self.args_int
-            .extend(std::iter::repeat(0).take(shape.arg_int as usize));
-        self.args_str
-            .extend(std::iter::repeat_with(ErbStr::empty).take(shape.arg_str as usize));
+        let ai_len = self.args_int.len() + shape.arg_int as usize;
+        self.args_int.resize(ai_len, 0);
+        let as_len = self.args_str.len() + shape.arg_str as usize;
+        self.args_str.resize(as_len, ErbStr::empty());
 
         // W9-REF：本帧的别名区间从当前 arena 末尾开始；别名已在绑定阶段解析完，
         // 先压帧再落参数，后续系统形参写失败由 fail() 按本帧 charged_vars 完整回收。
@@ -630,7 +881,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 self.locals_int[(arena.base_int + slot) as usize] = v;
             }
             BoundParam::LocalStr(slot, s) => {
-                self.locals_str[(arena.base_str + slot) as usize] = s;
+                self.locals_str[(arena.base_str + slot) as usize] = Some(s);
             }
             BoundParam::ArgInt(slot, v) => {
                 self.args_int[(arena.arg_int_base + slot) as usize] = v;
@@ -1165,7 +1416,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                 let e = self.exec_error(ExecErrorKind::InvalidOperand, "return dst out of range");
                 return self.fail(e);
             };
-            *slot = s;
+            *slot = Some(s);
             return Ok(());
         }
         let v = match value {
