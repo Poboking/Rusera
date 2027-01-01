@@ -246,8 +246,8 @@ fn boot_meta_fixture_fields() {
     assert_eq!(meta.counts.files, 2);
     assert_eq!(meta.counts.labelsets, 2);
     assert_eq!(meta.functions.len(), 2);
-    assert_eq!(meta.functions[0].name, "SYSTEM_TITLE");
-    assert_eq!(meta.functions[1].name, "MINI_UTIL");
+    assert_eq!(meta.functions[0].name.as_ref(), "SYSTEM_TITLE");
+    assert_eq!(meta.functions[1].name.as_ref(), "MINI_UTIL");
     assert_eq!(meta.global_dims.len(), 1);
     assert_eq!(meta.global_dims[0].file, "00_const.ERH");
     assert_eq!(meta.private_dims.len(), 1);

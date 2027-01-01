@@ -203,8 +203,8 @@ impl Program {
             functions.push(DbgFunction {
                 fid,
                 index: m.index,
-                key: m.key.clone(),
-                name: m.name.clone(),
+                key: m.key.to_string(),
+                name: m.name.to_string(),
                 flags: m.flags,
                 position: m.position.clone(),
                 entry,
