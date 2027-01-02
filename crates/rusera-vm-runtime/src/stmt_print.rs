@@ -1005,10 +1005,10 @@ mod tests {
             run_simple(nodes, "FORM_STR_NULLABLE", "PRINTFORM", 0, Some(arg_one(2))).unwrap_err();
         assert!(err.contains("format width must be numeric"), "got: {err}");
 
-        // Curly 对非数值（必须带宽度才走 EXPR_FORM；裸 `{}` 走模板占位按 getStrValue 渲染）：
+        // Skiav21：Curly 对 Str / Percent 对 Int 均按值类型渲染（带宽度）。
         let nodes = vec![
             str_node("x"),
-            int_node(0),
+            int_node(1),
             form_node(vec![embedded(
                 0,
                 FormConv::Curly {
@@ -1017,17 +1017,12 @@ mod tests {
                 },
             )]),
         ];
-        let err =
-            run_simple(nodes, "FORM_STR_NULLABLE", "PRINTFORM", 0, Some(arg_one(2))).unwrap_err();
-        assert!(
-            err.contains("curly conversion expects numeric operand"),
-            "got: {err}"
-        );
+        let ev = run_simple(nodes, "FORM_STR_NULLABLE", "PRINTFORM", 0, Some(arg_one(2))).unwrap();
+        assert_eq!(texts(&ev), vec!["x".to_string()]);
 
-        // Percent 对非字符串：
         let nodes = vec![
+            int_node(3),
             int_node(1),
-            int_node(0),
             form_node(vec![embedded(
                 0,
                 FormConv::Percent {
@@ -1036,12 +1031,8 @@ mod tests {
                 },
             )]),
         ];
-        let err =
-            run_simple(nodes, "FORM_STR_NULLABLE", "PRINTFORM", 0, Some(arg_one(2))).unwrap_err();
-        assert!(
-            err.contains("percent conversion expects string operand"),
-            "got: {err}"
-        );
+        let ev = run_simple(nodes, "FORM_STR_NULLABLE", "PRINTFORM", 0, Some(arg_one(2))).unwrap();
+        assert_eq!(texts(&ev), vec!["3".to_string()]);
     }
     #[test]
     fn yenat_with_constant_condition_folds_to_the_selected_branch() {

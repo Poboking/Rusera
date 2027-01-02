@@ -146,7 +146,7 @@ pub fn func_by_key(key: &str) -> Option<FunctionCode> {
         .map(|i| FUNC_BY_NAME[i].code)
 }
 
-/// Builtin id (index into `BUILTINS` / `METHOD_NAMES` / `BUILTIN_FUNCS`, all 332 entries).
+/// Builtin id (index into `BUILTINS` / `METHOD_NAMES` / `BUILTIN_FUNCS`, all 340 entries).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct BuiltinId(pub u16);
 

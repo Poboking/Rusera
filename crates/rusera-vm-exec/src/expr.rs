@@ -774,17 +774,12 @@ impl<S: FlatStmtSource> KernelExec<S> {
                     }
                     return self.eval_str_literal(piece.expr);
                 }
-                // 单占位 `%expr%` 无宽度：直接返回表达式结果本身，省去 Vec 拷贝/二次
-                // ErbStr 分配与重复字符串计费（地图逐格 `%SUBSTRINGU(...)%` 最高频）。
+                // 单占位 `%expr%` 无宽度：字符串叶子直接返回本身，省去 Vec 拷贝/二次
+                // ErbStr 分配；非字符串（Skiav21 起 `%INT%`/`%REAL%` 合法）回落通用渲染。
                 if piece.kind == FORM_PIECE_PERCENT && piece.width == NO_EXPR {
-                    let v = self.eval_arg_value(piece.expr, depth)?;
-                    return match v {
-                        Value::Str(s) => Ok(s),
-                        _ => Err(self.exec_error(
-                            ExecErrorKind::InvalidOperand,
-                            "percent conversion expects string operand",
-                        )),
-                    };
+                    if let Some(s) = self.try_eval_str_leaf(piece.expr)? {
+                        return Ok(s);
+                    }
                 }
             }
         }
@@ -820,19 +815,7 @@ impl<S: FlatStmtSource> KernelExec<S> {
                             self.eval(piece.expr, depth)?
                         }
                     };
-                    let ok = match (piece.kind, &v) {
-                        (FORM_PIECE_CURLY, Value::Int(_) | Value::Real(_)) => true,
-                        (FORM_PIECE_PERCENT, Value::Str(_)) => true,
-                        _ => false,
-                    };
-                    if !ok {
-                        let msg = if piece.kind == FORM_PIECE_CURLY {
-                            "curly conversion expects numeric operand"
-                        } else {
-                            "percent conversion expects string operand"
-                        };
-                        return Err(self.exec_error(ExecErrorKind::InvalidOperand, msg));
-                    }
+                    // Skiav21：`{}` 与 `%%` 均接受任意标量，渲染按值类型分派（form_render）。
                     let width = if piece.width == NO_EXPR {
                         None
                     } else {

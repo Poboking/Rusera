@@ -19,8 +19,8 @@ fn err_msg(e: rusera_vm_types::ErbError) -> String {
 #[test]
 fn coverage_is_exactly_the_registered_pure_batch() {
     let ids = supported_ids();
-assert_eq!(ids.len(), 49);
-    assert_eq!(table_coverage(), (49, BUILTINS.len()));
+    assert_eq!(ids.len(), 57);
+    assert_eq!(table_coverage(), (57, BUILTINS.len()));
     for id in &ids {
         let row = builtin_row(*id).unwrap();
         assert!(!row.placeholder, "{} placeholder", row.name);
@@ -87,4 +87,9 @@ fn representative_semantics() {
                Value::Real(rusera_vm_types::ErbReal(-2.0)));
     assert_eq!(invoke_named("INRANGE", &[i(5), i(1), i(10)]).unwrap(), Value::Int(1));
     assert_eq!(invoke_named("SIGN", &[i(0)]).unwrap(), Value::Int(0));
+    assert_eq!(invoke_named("CEIL", &[Some(Value::Real(rusera_vm_types::ErbReal(1.2)))]).unwrap(),
+               Value::Real(rusera_vm_types::ErbReal(2.0)));
+    assert_eq!(invoke_named("FLOOR", &[Some(Value::Real(rusera_vm_types::ErbReal(-1.2)))]).unwrap(),
+               Value::Real(rusera_vm_types::ErbReal(-2.0)));
+    assert_eq!(invoke_named("CEIL", &[i(-2)]).unwrap(), Value::Int(-2));
 }

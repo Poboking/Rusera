@@ -29,6 +29,14 @@ pub(super) fn contains(name: &str) -> bool {
             | "ABS"
             | "POWER"
             | "ROUND"
+            | "SIN"
+            | "COS"
+            | "TAN"
+            | "ASIN"
+            | "ACOS"
+            | "ATAN"
+            | "FLOOR"
+            | "CEIL"
             | "SQRT"
             | "CBRT"
             | "LOG"
@@ -80,6 +88,37 @@ fn checked_int_result(name: &str, d: f64) -> Result<Value, ErbError> {
         ));
     }
     Ok(Value::Int(d as i64))
+}
+
+fn math_extension(
+    name: &str,
+    args: &[Option<Value>],
+    check_nan_inf: bool,
+    unit_domain: bool,
+    f: fn(f64) -> f64,
+) -> Result<Value, ErbError> {
+    let a = super::required(args, 0, name)?;
+    let d = as_real(a)?;
+    if unit_domain && (d < -1.0 || d > 1.0) {
+        return Err(code_err(
+            name,
+            &format!("第 1 个参数({})在从-1到1的范围外", java_double(d)),
+        ));
+    }
+    let out = f(d);
+    if check_nan_inf {
+        if out.is_nan() {
+            return Err(code_err(name, "结果为 NaN"));
+        }
+        if out.is_infinite() {
+            return Err(code_err(name, "结果为无穷大"));
+        }
+    }
+    if matches!(a, Value::Real(_)) {
+        Ok(Value::Real(ErbReal(out)))
+    } else {
+        checked_int_result(name, out)
+    }
 }
 
 pub(super) fn invoke(
@@ -141,6 +180,14 @@ pub(super) fn invoke(
                 checked_int_result(name, rounded)
             }
         }
+        "SIN" => math_extension(name, args, true, false, f64::sin),
+        "COS" => math_extension(name, args, true, false, f64::cos),
+        "TAN" => math_extension(name, args, true, false, f64::tan),
+        "ASIN" => math_extension(name, args, true, true, f64::asin),
+        "ACOS" => math_extension(name, args, true, true, f64::acos),
+        "ATAN" => math_extension(name, args, true, false, f64::atan),
+        "FLOOR" => math_extension(name, args, false, false, f64::floor),
+        "CEIL" => math_extension(name, args, false, false, f64::ceil),
         "SQRT" => {
             let v = req_int(args, 0, name)?;
             if v < 0 {

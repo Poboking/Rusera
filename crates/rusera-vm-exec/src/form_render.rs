@@ -7,7 +7,7 @@
 //!   （Kotlin `FormStringTerm.kt:108-109` 引 `:236-237`：`GetFloatValue().ToString()`）。
 //! - Kotlin `core-vm/src/jvmMain/kotlin/com/rusera/port/core/expr/FormStringTerm.kt`：
 //!   Curly `:107-119`、Percent `:126-134`、YenAt `:136-138`、缺省假支 `:181-183`（缺 `:` → `""`）、
-//!   解析期类型闸 `:235-244`（`{}` 只放 INT/FLOAT，`%%` 只放 STR，所以「值类型 = 转换族」成立）。
+//!   Skiav21 起 `{}` / `%%` 接受任意标量，渲染按值类型分派（`{}`/`%%` 等价）。
 //! - 宽度折算 `LangManager.GetStrlenLang`（C# `StrForm.cs:72-73`）= 界面语言码页字节数，
 //!   不是显示宽度：Kotlin `LangCodec.strlen` `:405-413`（全 ASCII 快路径 → 无代理元整串 lenient
 //!   编码长度 → 含代理元逐 UTF-16 码元累加 `charWidth`，代理两半各记 1 字节）；
@@ -44,8 +44,8 @@ pub type ReserveFn<'a> = &'a mut dyn FnMut(usize) -> Result<(), ErbError>;
 ///
 /// 与 [`render_conv_i64`] 的唯一差别：`u32` 超过 `i32::MAX` 时经 `as i32` 会变负（等价 Kotlin
 /// `toInt()` 截断），Curly 报负宽错、Percent 静默原样；正常范围两入口逐字节一致。
-/// 值类型 → 转换族：`Int`/`Real` = Curly（`{}`），`Str` = Percent（`%%`）。这依赖解析期类型闸
-/// （Kotlin `:235-244`）：`{}` 只可能有 INT/FLOAT，`%%` 只可能有 STR。
+/// 值类型 → 渲染族：`Int`/`Real` 走数值（旧 Curly `{}`），`Str` 走字符串（旧 Percent `%%`）。
+/// Skiav21 起括号种类不再限制操作数类型，`%INT%` / `{STR}` 与对应族等价。
 pub fn render_conv(
     value: &Value,
     width: Option<u32>,

@@ -191,30 +191,20 @@ fn form_expr_yen_at_evaluates_only_selected_branch() {
 
 #[test]
 fn form_expr_type_errors_are_semantic_not_panic() {
-    // Curly 值非数值（Str）→ InvalidOperand（Kotlin getIntValue 类型闸同源语义）。
-    let e = run_form(|b| {
+    // Skiav21：{} / %% 接受任意标量，按值类型渲染。
+    let out = run_form(|b| {
         let s = b.str_const("x");
         vec![curly_piece(s, NO_EXPR, false)]
     })
-    .expect_err("curly with Str value must error");
-    match e.erb() {
-        Some(ErbError::Exec { kind, message, .. }) => {
-            assert_eq!(*kind, ExecErrorKind::InvalidOperand);
-            assert!(message.to_string().contains("curly conversion"), "{message}");
-        }
-        other => panic!("expected Exec/InvalidOperand, got {other:?}"),
-    }
+    .expect("curly with Str value renders");
+    assert_eq!(out, "x");
 
-    // Percent 值非 Str（Int）→ InvalidOperand。
-    let e = run_form(|b| {
+    let out = run_form(|b| {
         let n = b.int_const(3);
         vec![percent_piece(n, NO_EXPR, false)]
     })
-    .expect_err("percent with Int value must error");
-    match e.erb() {
-        Some(ErbError::Exec { kind, .. }) => assert_eq!(*kind, ExecErrorKind::InvalidOperand),
-        other => panic!("expected Exec/InvalidOperand, got {other:?}"),
-    }
+    .expect("percent with Int value renders");
+    assert_eq!(out, "3");
 
     // 宽度非数值（Str）→ InvalidOperand。
     let e = run_form(|b| {

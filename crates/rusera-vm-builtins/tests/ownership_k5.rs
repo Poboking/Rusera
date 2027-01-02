@@ -32,10 +32,10 @@ fn ledger_counts_and_owner_totals() {
     for (_, owner, _) in &r {
         *by_owner.entry(*owner).or_default() += 1;
     }
-    // 332 live table entries + 3 specs-only names (MAP_VALUES,
+    // 340 live table entries + 3 specs-only names (MAP_VALUES,
     // DISABLE_INPUT_MACRO, ENABLE_INPUT_MACRO) absent from the live table.
-    assert_eq!(BUILTINS.len(), 332);
-assert_eq!(by_owner.get("pure_impl"), Some(&49));
+    assert_eq!(BUILTINS.len(), 340);
+    assert_eq!(by_owner.get("pure_impl"), Some(&57));
     assert_eq!(by_owner.get("m3c_stateful"), Some(&156));
     assert_eq!(by_owner.get("host"), Some(&127));
     // The specs/live table define no compile-only builtin: the key never appears.
@@ -105,7 +105,7 @@ fn pure_impl_rows_are_exactly_the_dispatch_supported_set() {
         );
     }
     let ids = supported_ids();
-assert_eq!(ids.len(), 49);
+assert_eq!(ids.len(), 57);
     for id in &ids {
         live_supported.insert(id.row().expect("row").name);
     }

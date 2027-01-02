@@ -7,7 +7,7 @@
 //! - 内建自身持有的显式状态（`GETKEY` 的 key toggle、`MAP_*` 字符串映射表）
 //!   全部落在调用方持有的 [`StatefulState`] 里，由 exec 在每次表达式求值时传入
 //!   （对齐 C# `GlobalStatic`/`VEvaluator.VariableData.DataStringMaps` 的生命周期）；
-//! - 332 个内建的逐项归属见 [`inventory`]。
+//! - 340 个内建的逐项归属见 [`inventory`]。
 //!
 //! 接线状态：本文件只提供独立可测的 [`invoke_stateful`]；exec 的
 //! `invoke_named`/表达式求值分支切换由组长接线（K5 共享 `lib.rs`）。

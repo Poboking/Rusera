@@ -327,19 +327,21 @@ impl<S: FlatStmtSource> KernelExec<S> {
             let as_base = arena.arg_str_base as usize;
             self.args_int.resize(ai_base + arg_int as usize, 0);
             self.args_str.resize(as_base + arg_str as usize, ErbStr::empty());
+            let int_end = ai_base + have_int as usize;
+            let str_end = as_base + have_str as usize;
             let mut ii = ai_base;
             let mut si = as_base;
             for a in args {
                 match a {
-                    Value::Int(v) => {
+                    Value::Int(v) if ii < int_end => {
                         self.args_int[ii] = v;
                         ii += 1;
                     }
-                    Value::Str(s) => {
+                    Value::Str(s) if si < str_end => {
                         self.args_str[si] = s;
                         si += 1;
                     }
-                    Value::Real(_) => {}
+                    _ => {}
                 }
             }
             for i in have_int..arg_int {

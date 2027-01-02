@@ -1,8 +1,11 @@
 # name	owner	source
 ABS	pure_impl	table
+ACOS	pure_impl	table
 ALLSAMES	pure_impl	table
 ARRAYMSORT	m3c_stateful	table
 ARRAYMSORTEX	m3c_stateful	table
+ASIN	pure_impl	table
+ATAN	pure_impl	table
 BARSTR	pure_impl	table
 BGMCONTROL	host	table
 BITMAP_CACHE_ENABLE	host	table
@@ -16,6 +19,7 @@ CBGSETCIMG	host	table
 CBGSETG	host	table
 CBGSETSPRITE	host	table
 CBRT	pure_impl	table
+CEIL	pure_impl	table
 CHARATU	pure_impl	table
 CHARA_TO_ENTITY	m3c_stateful	table
 CHKCHARADATA	host	table
@@ -28,6 +32,7 @@ CMATCH	m3c_stateful	table
 COLOR_FROMNAME	pure_impl	table
 COLOR_FROMRGB	pure_impl	table
 CONVERT	pure_impl	table
+COS	pure_impl	table
 CSVABL	m3c_stateful	table
 CSVBASE	m3c_stateful	table
 CSVCALLNAME	m3c_stateful	table
@@ -112,6 +117,7 @@ FINDLASTELEMENT	m3c_stateful	table
 FIND_CHARADATA	m3c_stateful	table
 FLOWINPUT	m3c_stateful	table
 FLOWINPUTS	m3c_stateful	table
+FLOOR	pure_impl	table
 GCLEAR	host	table
 GCREATE	host	table
 GCREATED	host	table
@@ -248,6 +254,7 @@ SETANIMETIMER	host	table
 SETTEXTBOX	host	table
 SETVAR	m3c_stateful	table
 SIGN	pure_impl	table
+SIN	pure_impl	table
 SOUNDCONTROL	host	table
 SPRITEANIMEADDFRAME	host	table
 SPRITEANIMECREATE	host	table
@@ -300,6 +307,7 @@ SUBSTRING	pure_impl	table
 SUBSTRINGU	pure_impl	table
 SUMARRAY	m3c_stateful	table
 SUMCARRAY	m3c_stateful	table
+TAN	pure_impl	table
 TOFLOAT	pure_impl	table
 TOFULL	pure_impl	table
 TOHALF	pure_impl	table

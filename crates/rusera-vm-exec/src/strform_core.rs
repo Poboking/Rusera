@@ -208,21 +208,14 @@ impl<S: crate::source::FlatStmtSource> KernelExec<S> {
     }
 
     /// 解析 `expr[,width[,LEFT|RIGHT]]` 并交 form_render 渲染（Curly/Percent 共用）。
-    /// `curly=true` 时主表达式须数值型，`curly=false` 时须字符串型
-    /// （C# StrForm.cs:310-315/330-335；4.981 fork 增补浮点放行见 FormStringTerm.kt:230-243）。
-    fn render_conversion(&mut self, inner: &str, out: &mut Vec<u16>, curly: bool) -> Result<(), ErbError> {
+    /// Skiav21 起 `{}` / `% %` 都接受任意标量，渲染按值类型分派（同 form_render）。
+    fn render_conversion(&mut self, inner: &str, out: &mut Vec<u16>, _curly: bool) -> Result<(), ErbError> {
         let parts = split_top_commas(inner);
         let expr = parts.first().map(|s| s.trim()).unwrap_or("");
         if expr.is_empty() {
             return Err(self.code_error("STRFORM: 表单转换缺少表达式"));
         }
         let value = self.eval_runtime_expr(expr)?;
-        if curly && !matches!(value, Value::Int(_) | Value::Real(_)) {
-            return Err(self.code_error("STRFORM: { } 内的表达式不是数值型"));
-        }
-        if !curly && !matches!(value, Value::Str(_)) {
-            return Err(self.code_error("STRFORM: % % 内的表达式不是字符串型"));
-        }
         let width = if parts.len() >= 2 && !parts[1].trim().is_empty() {
             let wv = self.eval_runtime_expr(parts[1].trim())?;
             Some(as_i64(&wv)?)

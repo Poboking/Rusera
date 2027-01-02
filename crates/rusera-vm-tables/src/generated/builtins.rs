@@ -27,12 +27,15 @@ pub struct BuiltinRow {
     pub needs_expr_args: bool,
 }
 
-pub const BUILTIN_COUNT: usize = 332;
-pub const BUILTINS: [BuiltinRow; 332] = [
+pub const BUILTIN_COUNT: usize = 340;
+pub const BUILTINS: [BuiltinRow; 340] = [
     BuiltinRow { name: r#"ABS"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"ACOS"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"ALLSAMES"#, ret_type: OperandType::Int, min_args: 2, max_args: -1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"ARRAYMSORT"#, ret_type: OperandType::Int, min_args: 1, max_args: -1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"ARRAYMSORTEX"#, ret_type: OperandType::Int, min_args: 2, max_args: 4, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
+    BuiltinRow { name: r#"ASIN"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"ATAN"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"BARSTR"#, ret_type: OperandType::Str, min_args: 3, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"BGMCONTROL"#, ret_type: OperandType::Int, min_args: 1, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"BITMAP_CACHE_ENABLE"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
@@ -46,6 +49,7 @@ pub const BUILTINS: [BuiltinRow; 332] = [
     BuiltinRow { name: r#"CBGSETG"#, ret_type: OperandType::Int, min_args: 4, max_args: 4, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CBGSETSPRITE"#, ret_type: OperandType::Int, min_args: 1, max_args: 8, omit_start: 1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"CBRT"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"CEIL"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CHARATU"#, ret_type: OperandType::Str, min_args: 2, max_args: 2, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CHARA_TO_ENTITY"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CHKCHARADATA"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
@@ -58,6 +62,7 @@ pub const BUILTINS: [BuiltinRow; 332] = [
     BuiltinRow { name: r#"COLOR_FROMNAME"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"COLOR_FROMRGB"#, ret_type: OperandType::Int, min_args: 3, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CONVERT"#, ret_type: OperandType::Str, min_args: 2, max_args: 2, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"COS"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CSVABL"#, ret_type: OperandType::Int, min_args: 2, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CSVBASE"#, ret_type: OperandType::Int, min_args: 2, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"CSVCALLNAME"#, ret_type: OperandType::Str, min_args: 1, max_args: 2, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
@@ -140,6 +145,7 @@ pub const BUILTINS: [BuiltinRow; 332] = [
     BuiltinRow { name: r#"FINDLASTCHARA"#, ret_type: OperandType::Int, min_args: 2, max_args: 4, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"FINDLASTELEMENT"#, ret_type: OperandType::Int, min_args: 2, max_args: 5, omit_start: 2, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"FIND_CHARADATA"#, ret_type: OperandType::Int, min_args: 0, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"FLOOR"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"FLOWINPUT"#, ret_type: OperandType::Int, min_args: 1, max_args: 4, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"FLOWINPUTS"#, ret_type: OperandType::Int, min_args: 1, max_args: 2, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"GCLEAR"#, ret_type: OperandType::Int, min_args: 2, max_args: 6, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
@@ -278,6 +284,7 @@ pub const BUILTINS: [BuiltinRow; 332] = [
     BuiltinRow { name: r#"SETTEXTBOX"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"SETVAR"#, ret_type: OperandType::Int, min_args: 2, max_args: 2, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"SIGN"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
+    BuiltinRow { name: r#"SIN"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"SOUNDCONTROL"#, ret_type: OperandType::Int, min_args: 2, max_args: 4, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"SPRITEANIMEADDFRAME"#, ret_type: OperandType::Int, min_args: 9, max_args: 9, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"SPRITEANIMECREATE"#, ret_type: OperandType::Int, min_args: 3, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
@@ -330,6 +337,7 @@ pub const BUILTINS: [BuiltinRow; 332] = [
     BuiltinRow { name: r#"SUBSTRINGU"#, ret_type: OperandType::Str, min_args: 1, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"SUMARRAY"#, ret_type: OperandType::Int, min_args: 1, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
     BuiltinRow { name: r#"SUMCARRAY"#, ret_type: OperandType::Int, min_args: 1, max_args: 3, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: true },
+    BuiltinRow { name: r#"TAN"#, ret_type: OperandType::Int, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"TOFLOAT"#, ret_type: OperandType::Float, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"TOFULL"#, ret_type: OperandType::Str, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },
     BuiltinRow { name: r#"TOHALF"#, ret_type: OperandType::Str, min_args: 1, max_args: 1, omit_start: -1, variadic: None, placeholder: false, needs_expr_args: false },

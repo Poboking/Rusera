@@ -18,10 +18,10 @@ fn counts_lock_the_live_registry_baseline() {
     assert_eq!(OPCODE_KIND_RANGE_COUNT, 9);
     assert_eq!(FUNCTION_CODE_COUNT, 317);
     assert_eq!(FUNC_BY_NAME_COUNT, 315);
-    assert_eq!(METHOD_NAME_COUNT, 332);
+    assert_eq!(METHOD_NAME_COUNT, 340);
     assert_eq!(BUILTIN_VAR_COUNT, 161);
-    assert_eq!(BUILTIN_FUNC_COUNT, 332);
-    assert_eq!(BUILTIN_COUNT, 332);
+    assert_eq!(BUILTIN_FUNC_COUNT, 340);
+    assert_eq!(BUILTIN_COUNT, 340);
     assert_eq!(FOLD_PROBE_COUNT, 20);
     assert_eq!(ISA_INSTRUCTION_COUNT, 177);
     assert_eq!(ERROR_TEXT_COUNT, 104);

@@ -1,5 +1,5 @@
 //! M3c 有状态/宿主内建清点表（lane K6，由 `workspace-android/specs/builtin-functions.yaml` 生成的
-//! `rusera-vm-tables` 332 行注册面逐项归属；生成脚本口径见交付报告，表由单测对活注册面核验）。
+//! `rusera-vm-tables` 340 行注册面逐项归属；生成脚本口径见交付报告，表由单测对活注册面核验）。
 //!
 //! 归属定义（本表是 stateful 派发路由表；`pure/ownership.tsv` 是 pure 实现台账，
 //! 两表轴不同：`COLOR_FROMNAME` 等同时有 pure 值实现与 stateful 端口分派，inventory 按
@@ -82,12 +82,15 @@ impl Owner {
     }
 }
 
-/// 332 内建逐项归属（与 `rusera_vm_tables::BUILTINS` 同集合，顺序按注册表）。
+/// 340 内建逐项归属（与 `rusera_vm_tables::BUILTINS` 同集合，顺序按注册表）。
 pub static INVENTORY: &[(&str, Owner)] = &[
     ("ABS", Owner::Pure),
+    ("ACOS", Owner::Pure),
     ("ALLSAMES", Owner::Pure),
     ("ARRAYMSORT", Owner::Variable),
     ("ARRAYMSORTEX", Owner::Variable),
+    ("ASIN", Owner::Pure),
+    ("ATAN", Owner::Pure),
     ("BARSTR", Owner::Pure),
     ("BGMCONTROL", Owner::Audio),
     ("BITMAP_CACHE_ENABLE", Owner::Graphics),
@@ -101,6 +104,7 @@ pub static INVENTORY: &[(&str, Owner)] = &[
     ("CBGSETG", Owner::Graphics),
     ("CBGSETSPRITE", Owner::Graphics),
     ("CBRT", Owner::Pure),
+    ("CEIL", Owner::Pure),
     ("CHARATU", Owner::Pure),
     ("CHARA_TO_ENTITY", Owner::Entity),
     ("CHKCHARADATA", Owner::SaveFile),
@@ -113,6 +117,7 @@ pub static INVENTORY: &[(&str, Owner)] = &[
     ("COLOR_FROMNAME", Owner::Pure),
     ("COLOR_FROMRGB", Owner::Pure),
     ("CONVERT", Owner::Pure),
+    ("COS", Owner::Pure),
     ("CSVABL", Owner::Character),
     ("CSVBASE", Owner::Character),
     ("CSVCALLNAME", Owner::Character),
@@ -195,6 +200,7 @@ pub static INVENTORY: &[(&str, Owner)] = &[
     ("FINDLASTCHARA", Owner::Character),
     ("FINDLASTELEMENT", Owner::ExecEval),
     ("FIND_CHARADATA", Owner::SaveFile),
+    ("FLOOR", Owner::Pure),
     ("FLOWINPUT", Owner::FlowProcess),
     ("FLOWINPUTS", Owner::FlowProcess),
     ("GCLEAR", Owner::Graphics),
@@ -335,6 +341,7 @@ pub static INVENTORY: &[(&str, Owner)] = &[
     ("SETTEXTBOX", Owner::Console),
     ("SETVAR", Owner::Variable),
     ("SIGN", Owner::Pure),
+    ("SIN", Owner::Pure),
     ("SOUNDCONTROL", Owner::Audio),
     ("SPRITEANIMEADDFRAME", Owner::Sprite),
     ("SPRITEANIMECREATE", Owner::Sprite),
@@ -387,6 +394,7 @@ pub static INVENTORY: &[(&str, Owner)] = &[
     ("SUBSTRINGU", Owner::Pure),
     ("SUMARRAY", Owner::ExecEval),
     ("SUMCARRAY", Owner::ExecEval),
+    ("TAN", Owner::Pure),
     ("TOFLOAT", Owner::Pure),
     ("TOFULL", Owner::Pure),
     ("TOHALF", Owner::Pure),

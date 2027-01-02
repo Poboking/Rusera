@@ -148,11 +148,10 @@ fn strform_backslash_escapes_and_literals() {
 }
 
 #[test]
-fn strform_conversion_type_gates_match_4_981() {
-    let curly = run_strform(r#"{"abc"}"#, "").unwrap_err();
-    assert!(curly.contains("{ } 内的表达式不是数值型"), "got: {curly}");
-    let percent = run_strform("%1+2%", "").unwrap_err();
-    assert!(percent.contains("% % 内的表达式不是字符串型"), "got: {percent}");
+fn strform_conversion_accepts_any_scalar_like_skiav21() {
+    // Skiav21 放宽了 {} / %% 的类型闸：按值类型渲染。
+    assert_eq!(run_strform(r#"{"abc"}"#, "abc").unwrap(), 1);
+    assert_eq!(run_strform("%1+2%", "3").unwrap(), 1);
 }
 
 #[test]

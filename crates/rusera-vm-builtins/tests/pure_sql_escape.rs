@@ -37,7 +37,7 @@ fn sql_escape_is_registered_as_pure_strings_handler() {
     assert_eq!(handler_group(id), Some(PureGroup::Strings));
     assert_eq!(resolve_id("sql_escape"), Some(id));
     let (covered, total) = table_coverage();
-    assert_eq!(total, 332);
+    assert_eq!(total, 340);
     assert!(covered >= 47);
 }
 

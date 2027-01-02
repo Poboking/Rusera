@@ -1873,14 +1873,14 @@ pub struct BuiltinFuncRow {
     pub can_return_float: bool,
 }
 
-pub const BUILTIN_FUNC_COUNT: usize = 332;
+pub const BUILTIN_FUNC_COUNT: usize = 340;
 // can_return_float is the only field not shared with BUILTINS; store it as a bitset.
 const BUILTIN_FLOAT_RETURN_BITS: [u64; 6] = [
+    0x0000000200100062,
+    0x0010000000000000,
     0x0000000000000000,
-    0x0000000000000000,
-    0x0000000000000000,
-    0x0004040000000000,
-    0x0000000000000000,
+    0x8101000000000000,
+    0x0010000000000000,
     0x0000000000000000,
 ];
 

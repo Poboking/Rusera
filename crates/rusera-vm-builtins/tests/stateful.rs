@@ -420,9 +420,9 @@ impl ResultPort for FakeResult {
 // ───────────── 清点表 / 注册面核验 ─────────────
 
 #[test]
-fn inventory_covers_all_332_rows_and_matches_groups() {
-    assert_eq!(BUILTINS.len(), 332);
-    assert_eq!(inventory::INVENTORY.len(), 332);
+fn inventory_covers_all_340_rows_and_matches_groups() {
+    assert_eq!(BUILTINS.len(), 340);
+    assert_eq!(inventory::INVENTORY.len(), 340);
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut group_counts: HashMap<&'static str, usize> = HashMap::new();
@@ -475,14 +475,14 @@ fn inventory_covers_all_332_rows_and_matches_groups() {
         }
     }
 
-    // 逐项归属计数（与 specs 生成的 332 行注册面一致）
+    // 逐项归属计数（与 specs 生成的 340 行注册面一致）
     let count = |k: &str| counts.get(k).copied().unwrap_or(0);
     // 已进 pure dispatch 的原 PurePending（ALLSAMES/BARSTR/HTML_ESCAPE/
     // HTML_TOPLAINTEXT/STRFIND/STRLENS/SUBSTRING/TOFULL/TOHALF）改标 Pure；
     // MONEYSTR 于 W20-L5 P1-2 迁入 Config 有状态域（读宿主 MoneyLabel/MoneyFirst）；
     // 17 个数组折叠/正则/STRFORM/HTML 行族已由 exec 专用求值核承载（expr.rs 分派 +
     // w22/w25/w26 车道），标 ExecEval（group=None，不占 builtins 状态域），PurePending 清零。
-    assert_eq!(count("Pure"), 49);
+    assert_eq!(count("Pure"), 57);
     assert_eq!(count("ExecEval"), 17);
     assert_eq!(count("Time"), 4);
     assert_eq!(count("Rng"), 1);
@@ -506,8 +506,8 @@ fn inventory_covers_all_332_rows_and_matches_groups() {
     assert_eq!(count("Sprite"), 14);
     assert_eq!(count("Graphics"), 44);
     let total: usize = counts.values().sum();
-    assert_eq!(total, 332);
-    assert_eq!(inventory::INVENTORY.len(), 332);
+    assert_eq!(total, 340);
+    assert_eq!(inventory::INVENTORY.len(), 340);
 
     // 有状态/宿主域成员数：15 个 StatefulGroup 域合计 266（含 Graphics 44、Variable 20、
     // W28-L2 新增 Xml 18、MacroTable 7）。
@@ -676,10 +676,10 @@ fn pure_oracle_names_route_away_from_stateful() {
             names.push(name.to_string());
         }
     }
-    assert_eq!(rows, 231);
+    assert_eq!(rows, 256);
     // 夹具含大小写变体 MIN(×5)/Min/min（大小写不敏感解析到同一内建），
-    // 原名去重 37、规范化后 35 个内建。
-    assert_eq!(names.len(), 37);
+    // 原名去重 45、规范化后 43 个内建。
+    assert_eq!(names.len(), 45);
     let mut canonical: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for name in &names {
         let id = rusera_vm_tables::builtin_id_ci(name)
@@ -690,7 +690,7 @@ fn pure_oracle_names_route_away_from_stateful() {
         assert_eq!(inventory::owner_of(canon), Some(Owner::Pure), "{canon} owner");
         assert!(!is_implemented(id));
     }
-    assert_eq!(canonical.len(), 35);
+    assert_eq!(canonical.len(), 43);
 }
 
 #[test]
